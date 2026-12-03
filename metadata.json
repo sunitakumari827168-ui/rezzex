@@ -1,0 +1,6 @@
+{
+  "name": "MSW Reseller Hub",
+  "description": "Reseller storefront, Telegram store bot command hub, and automated license key delivery console for the MSW MODS Store Reseller API v1.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

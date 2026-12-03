@@ -1,0 +1,926 @@
+import "dotenv/config";
+import crypto from "node:crypto";
+import path from "node:path";
+import express from "express";
+import type { NextFunction, Request, Response } from "express";
+import type {
+  AdminProductItem,
+  BalanceResponse,
+  BuyResponse,
+  CatalogProduct,
+  CatalogResponse,
+  CustomerSummary,
+  DeliveredOrder,
+} from "./src/types/reseller.ts";
+
+const MSW_ENDPOINT = "https://mswpannel.shop/api/reseller_v1.php";
+const PORT = Number(process.env.PORT) || 3000;
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
+const ENV_PASSCODE_SALT = crypto.randomBytes(16).toString("hex");
+
+interface CustomerRecord {
+  username: string;
+  salt: string;
+  passwordHash: string;
+  balance: number; // stored in USDT
+  createdAt: string;
+}
+
+interface AuthenticatedRequest extends Request {
+  sessionUser?: {
+    username: string;
+    role: "customer" | "admin";
+    jti: string;
+  };
+}
+
+const customers = new Map<string, CustomerRecord>();
+const orderLedger: DeliveredOrder[] = [];
+const revokedTokenIds = new Set<string>();
+const hiddenProductIds = new Set<number>();
+const restoredProductIds = new Set<number>();
+
+const ADMIN_SCRYPT_DIGESTS: ReadonlyArray<{ salt: string; hash: string }> = [
+  {
+    salt: "ffd47874a42bdd40e2adeb20ba7de587",
+    hash: "bb74f5cffedbb42fb872aaa938e45c7b5d9aeae943b0d47b461378a67aecf4009298958d39ba9d3c690b0421ddf92ba9c78920ab7f15318f0cd3e558ce2bf08b",
+  },
+  {
+    salt: "494ce6825804b22d8484e4d024a0f631",
+    hash: "89e8e6b0c5fc55c04d37589bcb6910e5a7284c011c0c41dc5dbfd5a9b891657594ba99f3b68604103cb516fe96c017b81051dd3db7b8609369531253187224e1",
+  },
+];
+
+let catalogCache: { expiresAt: number; products: CatalogProduct[] } | null = null;
+const ADMIN_BALANCE_MULTIPLIER = 4;
+let rateMultiplier = 4;
+let markupPercent = 0;
+let inrPerUsdt = 100;
+let storefrontEnabled = true;
+
+function getMswApiKey(): string {
+  return (process.env.MSW_API_KEY ?? "").trim();
+}
+
+function getAdminUsername(): string {
+  return (process.env.ADMIN_USERNAME ?? "ATULAY").trim() || "ATULAY";
+}
+
+function getEnvAdminPasscode(): string {
+  return (process.env.ADMIN_PASSCODE ?? "").trim();
+}
+
+function hashSecret(value: string, salt = crypto.randomBytes(16).toString("hex")): { salt: string; hash: string } {
+  const hash = crypto.scryptSync(value, salt, 64).toString("hex");
+  return { salt, hash };
+}
+
+function verifySecret(candidate: string, salt: string, expectedHex: string): boolean {
+  const candidateBuf = crypto.scryptSync(candidate, salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, "hex");
+  return candidateBuf.length === expectedBuf.length && crypto.timingSafeEqual(candidateBuf, expectedBuf);
+}
+
+function verifyAdminPassword(candidate: string): boolean {
+  if (!candidate) return false;
+  const envPasscode = getEnvAdminPasscode();
+  if (envPasscode) {
+    const candidateBuf = crypto.scryptSync(candidate, ENV_PASSCODE_SALT, 64);
+    const expectedBuf = crypto.scryptSync(envPasscode, ENV_PASSCODE_SALT, 64);
+    if (crypto.timingSafeEqual(candidateBuf, expectedBuf)) {
+      return true;
+    }
+  }
+  return ADMIN_SCRYPT_DIGESTS.some((entry) => verifySecret(candidate, entry.salt, entry.hash));
+}
+
+function signPayload(payload: Record<string, unknown>): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sigB64 = crypto.createHmac("sha256", SESSION_SECRET).update(payloadB64).digest("base64url");
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifySignedPayload<T>(token: string): T | null {
+  const dotIdx = token.indexOf(".");
+  if (dotIdx <= 0) return null;
+
+  const payloadB64 = token.slice(0, dotIdx);
+  const sigB64 = token.slice(dotIdx + 1);
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payloadB64).digest("base64url");
+  const providedBuf = Buffer.from(sigB64, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+function createHumanToken(): string {
+  return signPayload({
+    typ: "human_check",
+    nonce: crypto.randomUUID(),
+    exp: Date.now() + 1000 * 60 * 15,
+  });
+}
+
+function verifyHumanToken(token: string): boolean {
+  const parsed = verifySignedPayload<{ typ?: unknown; exp?: unknown }>(token);
+  return Boolean(parsed && parsed.typ === "human_check" && typeof parsed.exp === "number" && parsed.exp > Date.now());
+}
+
+function createSessionToken(username: string, role: "customer" | "admin"): string {
+  return signPayload({
+    typ: "session",
+    sub: username,
+    role,
+    jti: crypto.randomUUID(),
+    exp: Date.now() + 1000 * 60 * 60 * 12,
+  });
+}
+
+function verifySessionToken(
+  token: string,
+): { username: string; role: "customer" | "admin"; jti: string } | null {
+  const parsed = verifySignedPayload<{
+    typ?: unknown;
+    sub?: unknown;
+    role?: unknown;
+    jti?: unknown;
+    exp?: unknown;
+  }>(token);
+
+  if (
+    !parsed ||
+    parsed.typ !== "session" ||
+    typeof parsed.sub !== "string" ||
+    (parsed.role !== "customer" && parsed.role !== "admin") ||
+    typeof parsed.jti !== "string" ||
+    typeof parsed.exp !== "number" ||
+    parsed.exp <= Date.now() ||
+    revokedTokenIds.has(parsed.jti)
+  ) {
+    return null;
+  }
+  return { username: parsed.sub, role: parsed.role, jti: parsed.jti };
+}
+
+function extractBearerToken(req: Request): string {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+    return "";
+  }
+  return authHeader.slice(7).trim();
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifySessionToken(token) : null;
+  if (!session) {
+    res.status(401).json({
+      status: "error",
+      code: "UNAUTHORIZED",
+      message: "Sign in with an admin-created account to continue.",
+    });
+    return;
+  }
+  req.sessionUser = session;
+  next();
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifySessionToken(token) : null;
+  if (!session) {
+    res.status(401).json({
+      status: "error",
+      code: "UNAUTHORIZED",
+      message: "Admin authentication required.",
+    });
+    return;
+  }
+  if (session.role !== "admin") {
+    res.status(403).json({
+      status: "error",
+      code: "FORBIDDEN",
+      message: "Admin privileges required.",
+    });
+    return;
+  }
+  req.sessionUser = session;
+  next();
+}
+
+function roundUsdt(amount: number): number {
+  return Math.round(amount * 100) / 100;
+}
+
+function convertInrToUsdt(inrPrice: number, applyCustomerRate = true): number {
+  const multiplier = applyCustomerRate ? rateMultiplier * (1 + markupPercent / 100) : 1;
+  const adjustedInr = inrPrice * multiplier;
+  const usdt = adjustedInr / inrPerUsdt;
+  return Math.max(0.01, roundUsdt(usdt));
+}
+
+function isDefaultTestProduct(product: CatalogProduct): boolean {
+  const name = String(product.name ?? "");
+  const code = String(product.product_id ?? "");
+  return /\btest\b/i.test(name) || /\btest\b/i.test(code);
+}
+
+function isProductHidden(product: CatalogProduct): boolean {
+  const pid = Number(product.pid);
+  if (hiddenProductIds.has(pid)) return true;
+  if (restoredProductIds.has(pid)) return false;
+  return isDefaultTestProduct(product);
+}
+
+function formatPriceRangeUsdt(product: CatalogProduct, applyCustomerRate: boolean): string {
+  const prices = (product.durations ?? [])
+    .map((d) => convertInrToUsdt(d.price, applyCustomerRate))
+    .filter((p) => Number.isFinite(p));
+  if (prices.length === 0) return "—";
+  const min = Math.min(...prices);
+  const max = Math.max(...prices);
+  return min === max ? `$${min.toFixed(2)}` : `$${min.toFixed(2)}–$${max.toFixed(2)}`;
+}
+
+async function callMswApi<T extends { status: string; message?: string; code?: string }>(
+  params: Record<string, string | number>,
+): Promise<T> {
+  const apiKey = getMswApiKey();
+  if (!apiKey) {
+    return {
+      status: "error",
+      code: "MISSING_API_KEY",
+      message:
+        "MSW_API_KEY is not configured in environment Secrets. Add MSW_API_KEY in AI Studio Secrets to connect your live reseller account.",
+    } as T;
+  }
+
+  const formBody = new URLSearchParams();
+  formBody.set("api_key", apiKey);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && String(value).length > 0) {
+      formBody.set(key, String(value));
+    }
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const response = await fetch(MSW_ENDPOINT, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-API-KEY": apiKey,
+        Accept: "application/json",
+      },
+      body: formBody.toString(),
+      signal: controller.signal,
+    });
+
+    const rawText = await response.text();
+    let parsed: T;
+    try {
+      parsed = JSON.parse(rawText) as T;
+    } catch {
+      return {
+        status: "error",
+        code: "INVALID_UPSTREAM_JSON",
+        message: `Reseller API returned an unexpected non-JSON response (HTTP ${response.status}).`,
+      } as T;
+    }
+
+    if (!response.ok && parsed.status !== "error") {
+      return {
+        status: "error",
+        code: `HTTP_${response.status}`,
+        message: parsed.message ?? `Reseller API returned HTTP ${response.status}.`,
+      } as T;
+    }
+
+    return parsed;
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    return {
+      status: "error",
+      code: isAbort ? "UPSTREAM_TIMEOUT" : "UPSTREAM_UNREACHABLE",
+      message: isAbort
+        ? "Request to mswpannel.shop timed out after 15 seconds."
+        : "Could not reach mswpannel.shop Reseller API. Check network connectivity and try again.",
+    } as T;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function fetchCatalogCached(forceRefresh = false): Promise<CatalogResponse> {
+  if (!forceRefresh && catalogCache && Date.now() < catalogCache.expiresAt) {
+    return { status: "success", products: catalogCache.products };
+  }
+  const data = await callMswApi<CatalogResponse>({ action: "catalog" });
+  if (data.status === "success" && Array.isArray(data.products)) {
+    catalogCache = {
+      expiresAt: Date.now() + 10_000,
+      products: data.products,
+    };
+  }
+  return data;
+}
+
+interface ValidatedBuyInput {
+  ok: true;
+  productId: number;
+  duration: string;
+  quantity: number;
+  androidId?: string;
+}
+
+interface InvalidBuyInput {
+  ok: false;
+  message: string;
+}
+
+function validateBuyInput(raw: {
+  product_id?: unknown;
+  duration?: unknown;
+  quantity?: unknown;
+  android_id?: unknown;
+}): ValidatedBuyInput | InvalidBuyInput {
+  const pidNum = Number(raw.product_id);
+  if (!Number.isInteger(pidNum) || pidNum <= 0) {
+    return { ok: false, message: "Select a valid product panel." };
+  }
+
+  const durationStr = typeof raw.duration === "string" ? raw.duration.trim() : "";
+  if (!durationStr || durationStr.length > 64) {
+    return { ok: false, message: "Select a valid validity duration." };
+  }
+
+  const qtyRaw =
+    raw.quantity === undefined || raw.quantity === null || raw.quantity === "" ? 1 : Number(raw.quantity);
+  if (!Number.isInteger(qtyRaw) || qtyRaw < 1 || qtyRaw > 10) {
+    return { ok: false, message: "Quantity must be between 1 and 10." };
+  }
+
+  let androidId: string | undefined;
+  if (typeof raw.android_id === "string" && raw.android_id.trim().length > 0) {
+    const cleaned = raw.android_id.trim();
+    if (cleaned.length > 64 || !/^[a-zA-Z0-9._:-]+$/.test(cleaned)) {
+      return {
+        ok: false,
+        message: "Device ID may only contain letters, numbers, dots, hyphens, colons, or underscores.",
+      };
+    }
+    androidId = cleaned;
+  }
+
+  return {
+    ok: true,
+    productId: pidNum,
+    duration: durationStr,
+    quantity: qtyRaw,
+    androidId,
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: "256kb" }));
+
+  // Cloudflare-style human verification token endpoint
+  app.post("/api/auth/verify-human", (_req: Request, res: Response) => {
+    res.json({
+      status: "success",
+      humanToken: createHumanToken(),
+    });
+  });
+
+  // Public auth status
+  app.get("/api/auth/status", (_req: Request, res: Response) => {
+    res.json({
+      envConfigured: Boolean(getEnvAdminPasscode()),
+      adminSetupRequired: false,
+    });
+  });
+
+  // Unified Login (Admin ATULAY or Admin-Created Customers; No public registration)
+  app.post("/api/auth/login", async (req: Request, res: Response) => {
+    const humanToken = typeof req.body?.humanToken === "string" ? req.body.humanToken : "";
+    if (!verifyHumanToken(humanToken)) {
+      res.status(403).json({
+        status: "error",
+        message: "Human verification expired or missing. Please complete verification again.",
+      });
+      return;
+    }
+
+    const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const adminUsername = getAdminUsername();
+
+    // Check integrated Admin login first (Username & Password in same customer login)
+    if (rawUser && rawUser.toLowerCase() === adminUsername.toLowerCase()) {
+      if (!verifyAdminPassword(password)) {
+        res.status(401).json({
+          status: "error",
+          message: "Invalid username or password. Contact your administrator for account access.",
+        });
+        return;
+      }
+
+      const bal = await callMswApi<BalanceResponse>({ action: "balance" });
+      const inrBal = bal.status === "success" && typeof bal.balance === "number" ? bal.balance : 0;
+      const token = createSessionToken(adminUsername, "admin");
+      res.json({
+        status: "success",
+        token,
+        user: {
+          username: adminUsername,
+          role: "admin",
+          balance: roundUsdt((inrBal / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER),
+        },
+      });
+      return;
+    }
+
+    const record = customers.get(rawUser.toLowerCase());
+    if (!record || !password || !verifySecret(password, record.salt, record.passwordHash)) {
+      res.status(401).json({
+        status: "error",
+        message: "Invalid username or password. Contact your administrator for account access.",
+      });
+      return;
+    }
+
+    const token = createSessionToken(record.username, "customer");
+    res.json({
+      status: "success",
+      token,
+      user: {
+        username: record.username,
+        role: "customer",
+        balance: record.balance,
+      },
+    });
+  });
+
+  // Sign Out
+  app.post("/api/auth/logout", (req: Request, res: Response) => {
+    const token = extractBearerToken(req);
+    const session = token ? verifySessionToken(token) : null;
+    if (session) {
+      revokedTokenIds.add(session.jti);
+    }
+    res.json({ status: "success" });
+  });
+
+  // Authenticated User Profile & USDT Balance
+  app.get("/api/store/me", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const session = req.sessionUser!;
+    if (session.role === "admin") {
+      const bal = await callMswApi<BalanceResponse>({ action: "balance" });
+      const inrBal = bal.status === "success" && typeof bal.balance === "number" ? bal.balance : 0;
+      res.json({
+        status: "success",
+        user: {
+          username: session.username,
+          role: "admin",
+          balance: roundUsdt((inrBal / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER),
+        },
+      });
+      return;
+    }
+
+    const customer = customers.get(session.username.toLowerCase());
+    if (!customer) {
+      res.status(401).json({ status: "error", message: "Customer account no longer exists." });
+      return;
+    }
+    res.json({
+      status: "success",
+      user: {
+        username: customer.username,
+        role: "customer",
+        balance: customer.balance,
+      },
+    });
+  });
+
+  // Catalog converted to USDT
+  app.post("/api/store/catalog", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const force = Boolean(req.body && req.body.force === true);
+    const data = await fetchCatalogCached(force);
+    if (data.status !== "success" || !Array.isArray(data.products)) {
+      res.json(data);
+      return;
+    }
+
+    const isAdmin = req.sessionUser?.role === "admin";
+    const visibleProducts = data.products.filter((product) => !isProductHidden(product));
+    const transformedProducts: CatalogProduct[] = visibleProducts.map((product) => ({
+      pid: product.pid,
+      product_id: product.product_id,
+      name: product.name,
+      system: product.system,
+      status: product.status,
+      is_maintenance: product.is_maintenance,
+      durations: (product.durations ?? []).map((tier) => ({
+        key: tier.key,
+        duration: tier.duration,
+        price: convertInrToUsdt(tier.price, true),
+        inr_price: isAdmin ? tier.price : undefined,
+        stock: tier.stock,
+        maintenance: tier.maintenance,
+      })),
+    }));
+
+    res.json({
+      status: "success",
+      storefrontEnabled,
+      rateMultiplier,
+      markupPercent,
+      inrPerUsdt,
+      products: transformedProducts,
+    });
+  });
+
+  // Key Generation in USDT
+  app.post("/api/store/generate-keys", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const session = req.sessionUser!;
+    if (!storefrontEnabled && session.role !== "admin") {
+      res.status(503).json({
+        status: "error",
+        code: "STOREFRONT_PAUSED",
+        message: "Key generation is temporarily paused by the store administrator.",
+      });
+      return;
+    }
+
+    const validated = validateBuyInput(req.body ?? {});
+    if (!validated.ok) {
+      res.status(400).json({ status: "error", code: "VALIDATION_ERROR", message: validated.message });
+      return;
+    }
+
+    const catalogData = await fetchCatalogCached(false);
+    if (catalogData.status !== "success" || !Array.isArray(catalogData.products)) {
+      res.json({
+        status: "error",
+        message: catalogData.message ?? "Could not verify product catalog before generating keys.",
+      });
+      return;
+    }
+
+    const matchedProduct = catalogData.products.find((p) => Number(p.pid) === validated.productId);
+    if (!matchedProduct || isProductHidden(matchedProduct)) {
+      res.status(404).json({ status: "error", message: "Selected product panel was not found." });
+      return;
+    }
+    if (matchedProduct.is_maintenance) {
+      res.json({
+        status: "error",
+        code: "MAINTENANCE",
+        message: `Purchases for ${matchedProduct.name} are temporarily paused for maintenance.`,
+      });
+      return;
+    }
+
+    const matchedDuration = matchedProduct.durations?.find(
+      (d) => d.duration.toLowerCase() === validated.duration.toLowerCase(),
+    );
+    if (!matchedDuration) {
+      res.status(404).json({ status: "error", message: "Selected validity duration was not found." });
+      return;
+    }
+    if (matchedDuration.maintenance) {
+      res.json({
+        status: "error",
+        code: "DURATION_MAINTENANCE",
+        message: `The "${matchedDuration.duration}" plan for ${matchedProduct.name} is under maintenance.`,
+      });
+      return;
+    }
+    if (typeof matchedDuration.stock === "number" && matchedDuration.stock < validated.quantity) {
+      res.json({
+        status: "error",
+        code: "OUT_OF_STOCK",
+        message: `Only ${Math.max(0, matchedDuration.stock)} keys remain in stock for ${matchedDuration.duration}.`,
+      });
+      return;
+    }
+
+    validated.duration = matchedDuration.duration;
+    const isAdmin = session.role === "admin";
+    const unitUsdt = convertInrToUsdt(matchedDuration.price, true);
+    const totalUsdt = roundUsdt(unitUsdt * validated.quantity);
+
+    let customerRecord: CustomerRecord | undefined;
+    if (!isAdmin) {
+      customerRecord = customers.get(session.username.toLowerCase());
+      if (!customerRecord) {
+        res.status(401).json({ status: "error", message: "Customer account not found." });
+        return;
+      }
+      if (customerRecord.balance < totalUsdt) {
+        res.status(400).json({
+          status: "error",
+          code: "INSUFFICIENT_CUSTOMER_BALANCE",
+          message: `Insufficient USDT balance. Required $${totalUsdt.toFixed(2)} USDT, available $${customerRecord.balance.toFixed(2)} USDT. Contact your administrator to add funds.`,
+        });
+        return;
+      }
+    }
+
+    const buyParams: Record<string, string | number> = {
+      action: "buy",
+      product_id: validated.productId,
+      duration: validated.duration,
+      quantity: validated.quantity,
+    };
+    if (validated.androidId) {
+      buyParams.android_id = validated.androidId;
+    }
+
+    const data = await callMswApi<BuyResponse>(buyParams);
+    if (data.status !== "success") {
+      res.json(data);
+      return;
+    }
+
+    const keys =
+      Array.isArray(data.keys) && data.keys.length > 0
+        ? data.keys.map((k) => String(k))
+        : data.key
+          ? [String(data.key)]
+          : [];
+    const primaryKey = keys[0] ?? "";
+
+    if (customerRecord) {
+      customerRecord.balance = roundUsdt(Math.max(0, customerRecord.balance - totalUsdt));
+    }
+
+    const order: DeliveredOrder = {
+      id: crypto.randomUUID(),
+      order_id: String(data.order_id ?? `ORD-${Date.now()}`),
+      product_id: validated.productId,
+      product_name: String(data.product_name ?? matchedProduct.name),
+      duration: String(data.duration ?? validated.duration),
+      quantity: validated.quantity,
+      android_id: validated.androidId,
+      key: primaryKey,
+      keys,
+      unit_price: unitUsdt,
+      total_price: totalUsdt,
+      owner_username: session.username,
+      source: isAdmin ? "admin" : "customer",
+      created_at: new Date().toISOString(),
+    };
+
+    orderLedger.unshift(order);
+    if (orderLedger.length > 200) {
+      orderLedger.pop();
+    }
+    catalogCache = null;
+
+    res.json({
+      status: "success",
+      order_id: order.order_id,
+      product_name: order.product_name,
+      duration: order.duration,
+      key: primaryKey,
+      keys,
+      customer_balance: customerRecord?.balance,
+      remaining_balance:
+        isAdmin && typeof data.remaining_balance === "number"
+          ? roundUsdt((data.remaining_balance / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER)
+          : undefined,
+      order,
+    });
+  });
+
+  // User's Own Orders
+  app.get("/api/store/orders", requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const session = req.sessionUser!;
+    const filtered =
+      session.role === "admin"
+        ? orderLedger
+        : orderLedger.filter((o) => o.owner_username.toLowerCase() === session.username.toLowerCase());
+    res.json({ status: "success", orders: filtered });
+  });
+
+  // --- HIDDEN ADMIN API ROUTES (Admin-created customer accounts, USDT balances, markup, rate) ---
+  app.get("/api/admin/overview", requireAdmin, async (_req: Request, res: Response) => {
+    const [balData, catData] = await Promise.all([
+      callMswApi<BalanceResponse>({ action: "balance" }),
+      fetchCatalogCached(false),
+    ]);
+
+    const customerList: CustomerSummary[] = Array.from(customers.values()).map((c) => ({
+      username: c.username,
+      balance: c.balance,
+      created_at: c.createdAt,
+      orders_count: orderLedger.filter((o) => o.owner_username.toLowerCase() === c.username.toLowerCase()).length,
+    }));
+
+    const catalogProducts: AdminProductItem[] = (catData.products ?? []).map((p) => ({
+      pid: Number(p.pid),
+      name: p.name,
+      system: p.system,
+      status: p.status,
+      is_maintenance: p.is_maintenance,
+      hidden: isProductHidden(p),
+      base_usdt_range: formatPriceRangeUsdt(p, false),
+      customer_usdt_range: formatPriceRangeUsdt(p, true),
+    }));
+
+    res.json({
+      status: "success",
+      configured: Boolean(getMswApiKey()),
+      resellerBalance: balData,
+      resellerBalanceUsdt:
+        balData.status === "success" && typeof balData.balance === "number"
+          ? roundUsdt((balData.balance / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER)
+          : 0,
+      rateMultiplier,
+      markupPercent,
+      inrPerUsdt,
+      storefrontEnabled,
+      productsCount: catalogProducts.filter((p) => !p.hidden).length,
+      catalogProducts,
+      customers: customerList,
+      orders: orderLedger,
+    });
+  });
+
+  // Admin creates Customer account (Username + Password + Initial USDT balance)
+  app.post("/api/admin/customers", requireAdmin, (req: Request, res: Response) => {
+    const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const initialBalance = Number(req.body?.balance ?? 0);
+
+    if (!rawUser || rawUser.length < 3 || rawUser.length > 32 || !/^[a-zA-Z0-9._-]+$/.test(rawUser)) {
+      res.status(400).json({
+        status: "error",
+        message: "Username must be 3–32 characters (letters, numbers, dots, underscores, or hyphens).",
+      });
+      return;
+    }
+
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({
+        status: "error",
+        message: "Password must be between 6 and 128 characters.",
+      });
+      return;
+    }
+
+    if (!Number.isFinite(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
+      res.status(400).json({
+        status: "error",
+        message: "Initial USDT balance must be between 0 and 100,000.",
+      });
+      return;
+    }
+
+    const key = rawUser.toLowerCase();
+    if (customers.has(key) || key === "admin" || key === getAdminUsername().toLowerCase()) {
+      res.status(409).json({
+        status: "error",
+        message: `Customer "${rawUser}" already exists.`,
+      });
+      return;
+    }
+
+    const { salt, hash } = hashSecret(password);
+    const record: CustomerRecord = {
+      username: rawUser,
+      salt,
+      passwordHash: hash,
+      balance: roundUsdt(initialBalance),
+      createdAt: new Date().toISOString(),
+    };
+    customers.set(key, record);
+
+    res.json({
+      status: "success",
+      customer: {
+        username: record.username,
+        balance: record.balance,
+        created_at: record.createdAt,
+        orders_count: 0,
+      },
+    });
+  });
+
+  app.post("/api/admin/customers/credit", requireAdmin, (req: Request, res: Response) => {
+    const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+    const amount = Number(req.body?.amount);
+    const record = customers.get(rawUser.toLowerCase());
+    if (!record) {
+      res.status(404).json({ status: "error", message: "Customer account not found." });
+      return;
+    }
+    if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 100000) {
+      res.status(400).json({ status: "error", message: "Provide a valid USDT amount." });
+      return;
+    }
+
+    record.balance = roundUsdt(Math.max(0, record.balance + amount));
+    res.json({ status: "success", username: record.username, balance: record.balance });
+  });
+
+  app.delete("/api/admin/customers/:username", requireAdmin, (req: Request, res: Response) => {
+    const rawUser = typeof req.params.username === "string" ? req.params.username.trim().toLowerCase() : "";
+    if (!customers.has(rawUser)) {
+      res.status(404).json({ status: "error", message: "Customer account not found." });
+      return;
+    }
+    customers.delete(rawUser);
+    res.json({ status: "success" });
+  });
+
+  app.post("/api/admin/rate-multiplier", requireAdmin, (req: Request, res: Response) => {
+    const nextMultiplier = Number(req.body?.rateMultiplier);
+    if (!Number.isFinite(nextMultiplier) || nextMultiplier < 0.1 || nextMultiplier > 100) {
+      res.status(400).json({ status: "error", message: "Rate multiplier must be between 0.1 and 100." });
+      return;
+    }
+    rateMultiplier = Math.round(nextMultiplier * 100) / 100;
+    res.json({ status: "success", rateMultiplier });
+  });
+
+  app.post("/api/admin/products/visibility", requireAdmin, (req: Request, res: Response) => {
+    const productId = Number(req.body?.productId);
+    const hidden = Boolean(req.body?.hidden);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      res.status(400).json({ status: "error", message: "Provide a valid product ID." });
+      return;
+    }
+    if (hidden) {
+      hiddenProductIds.add(productId);
+      restoredProductIds.delete(productId);
+    } else {
+      hiddenProductIds.delete(productId);
+      restoredProductIds.add(productId);
+    }
+    res.json({ status: "success", productId, hidden });
+  });
+
+  app.post("/api/admin/markup", requireAdmin, (req: Request, res: Response) => {
+    const nextMarkup = Number(req.body?.markupPercent);
+    if (!Number.isFinite(nextMarkup) || nextMarkup < 0 || nextMarkup > 500) {
+      res.status(400).json({ status: "error", message: "Markup percentage must be between 0 and 500." });
+      return;
+    }
+    markupPercent = Math.round(nextMarkup * 100) / 100;
+    res.json({ status: "success", markupPercent });
+  });
+
+  app.post("/api/admin/currency-rate", requireAdmin, (req: Request, res: Response) => {
+    const nextRate = Number(req.body?.inrPerUsdt);
+    if (!Number.isFinite(nextRate) || nextRate < 1 || nextRate > 1000) {
+      res.status(400).json({ status: "error", message: "INR per 1 USDT rate must be between 1 and 1000." });
+      return;
+    }
+    inrPerUsdt = Math.round(nextRate * 100) / 100;
+    res.json({ status: "success", inrPerUsdt });
+  });
+
+  app.post("/api/admin/store-toggle", requireAdmin, (req: Request, res: Response) => {
+    storefrontEnabled = Boolean(req.body?.enabled);
+    res.json({ status: "success", storefrontEnabled });
+  });
+
+  if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`REZZEXLICENCEDASHBOARD listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});
