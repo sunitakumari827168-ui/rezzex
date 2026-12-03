@@ -122,19 +122,6 @@ function verifySignedPayload<T>(token: string): T | null {
   }
 }
 
-function createHumanToken(): string {
-  return signPayload({
-    typ: "human_check",
-    nonce: crypto.randomUUID(),
-    exp: Date.now() + 1000 * 60 * 15,
-  });
-}
-
-function verifyHumanToken(token: string): boolean {
-  const parsed = verifySignedPayload<{ typ?: unknown; exp?: unknown }>(token);
-  return Boolean(parsed && parsed.typ === "human_check" && typeof parsed.exp === "number" && parsed.exp > Date.now());
-}
-
 function createSessionToken(username: string, role: "customer" | "admin"): string {
   return signPayload({
     typ: "session",
@@ -400,15 +387,6 @@ async function startServer() {
     res.json({ status: "ok" });
   });
 
-  // Cloudflare-style human verification token endpoint (supports POST & GET)
-  app.all("/api/auth/verify-human", (_req: Request, res: Response) => {
-    res.setHeader("Cache-Control", "no-store");
-    res.json({
-      status: "success",
-      humanToken: createHumanToken(),
-    });
-  });
-
   // Public auth status
   app.get("/api/auth/status", (_req: Request, res: Response) => {
     res.json({
@@ -419,15 +397,6 @@ async function startServer() {
 
   // Unified Login (Admin ATULAY or Admin-Created Customers; No public registration)
   app.post("/api/auth/login", async (req: Request, res: Response) => {
-    const humanToken = typeof req.body?.humanToken === "string" ? req.body.humanToken : "";
-    if (!verifyHumanToken(humanToken)) {
-      res.status(403).json({
-        status: "error",
-        message: "Human verification expired or missing. Please complete verification again.",
-      });
-      return;
-    }
-
     const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     const adminUsername = getAdminUsername();

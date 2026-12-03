@@ -1,31 +1,22 @@
-import { useCallback, useEffect, useState } from "react";
-import { Check, Eye, EyeOff, Lock, ShieldCheck, User } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Eye, EyeOff, Lock, User } from "lucide-react";
 import type { AuthSessionResponse, AuthUser } from "../types/reseller";
 
 interface SecurityValidationScreenProps {
   onAuthenticated: (token: string, user: AuthUser) => void;
 }
 
-type GateStage = "cloudflare" | "validating" | "login";
-type CheckState = "idle" | "verifying" | "verified";
+type GateStage = "validating" | "login";
 
 const VALIDATION_DURATION_MS = 5000;
 
 export function SecurityValidationScreen({ onAuthenticated }: SecurityValidationScreenProps) {
-  const [stage, setStage] = useState<GateStage>("cloudflare");
+  const [stage, setStage] = useState<GateStage>("validating");
 
-  // Stage 1: Cloudflare-style verification
-  const [checkState, setCheckState] = useState<CheckState>("idle");
-  const [humanToken, setHumanToken] = useState<string>("");
-  const [checkError, setCheckError] = useState<string | null>(null);
-  const [rayId] = useState<string>(() =>
-    Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join(""),
-  );
-
-  // Stage 2: 5-second Security Validation
+  // Stage 1: 5-second Security Validation
   const [elapsedMs, setElapsedMs] = useState(0);
 
-  // Stage 3: Unified Customer & Admin Login
+  // Stage 2: Unified Customer & Admin Login
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -59,96 +50,9 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
     }
   };
 
-  const handleRunHumanCheck = useCallback(async () => {
-    if (checkState !== "idle") return;
-    setCheckState("verifying");
-    setCheckError(null);
-
-    const verifyViaPost = async () => {
-      const res = await fetch("/api/auth/verify-human", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({}),
-      });
-      const data = await parseJsonSafe<{ status?: string; humanToken?: string; message?: string }>(res);
-      return { res, data };
-    };
-
-    const verifyViaGet = async () => {
-      const res = await fetch(`/api/auth/verify-human?t=${Date.now()}`, {
-        method: "GET",
-        credentials: "same-origin",
-        headers: { Accept: "application/json" },
-        cache: "no-store",
-      });
-      const data = await parseJsonSafe<{ status?: string; humanToken?: string; message?: string }>(res);
-      return { res, data };
-    };
-
-    try {
-      const minWait = new Promise((resolve) => setTimeout(resolve, 650));
-
-      let attempt: {
-        res: Response;
-        data: { status?: string; humanToken?: string; message?: string } | null;
-      } | null = null;
-
-      try {
-        attempt = await verifyViaPost();
-      } catch {
-        attempt = null;
-      }
-
-      if (!attempt || !attempt.res.ok || attempt.data?.status !== "success" || !attempt.data?.humanToken) {
-        try {
-          attempt = await verifyViaGet();
-        } catch {
-          // Keep previous attempt if GET threw
-        }
-      }
-
-      await minWait;
-
-      if (!attempt) {
-        setCheckState("idle");
-        setCheckError("Unable to reach verification server. Please retry.");
-        return;
-      }
-
-      const { res, data } = attempt;
-      if (!res.ok || data?.status !== "success" || !data?.humanToken) {
-        setCheckState("idle");
-        setCheckError(
-          data?.message ?? `Verification failed (HTTP ${res.status}). Please retry.`,
-        );
-        return;
-      }
-
-      setHumanToken(data.humanToken);
-      setCheckState("verified");
-      setTimeout(() => {
-        setStage("validating");
-      }, 500);
-    } catch {
-      setCheckState("idle");
-      setCheckError("Unable to reach verification server. Please retry.");
-    }
-  }, [checkState]);
-
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
-
-    if (!humanToken) {
-      setCheckState("idle");
-      setStage("cloudflare");
-      setCheckError("Please complete human verification first.");
-      return;
-    }
 
     if (!username.trim() || !password) {
       setLoginError("Enter your username and password.");
@@ -167,19 +71,10 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
         body: JSON.stringify({
           username: username.trim(),
           password,
-          humanToken,
         }),
       });
 
       const data = await parseJsonSafe<AuthSessionResponse>(res);
-      if (res.status === 403) {
-        setHumanToken("");
-        setCheckState("idle");
-        setStage("cloudflare");
-        setCheckError(data?.message ?? "Human verification expired. Please verify again.");
-        return;
-      }
-
       if (!res.ok || data?.status !== "success" || !data?.token || !data?.user) {
         setLoginError(data?.message ?? `Sign-in failed (HTTP ${res.status}).`);
         return;
@@ -193,77 +88,7 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
     }
   };
 
-  // Stage 1: Cloudflare-style human verification
-  if (stage === "cloudflare") {
-    return (
-      <div className="min-h-screen bg-[#06030C] text-white flex flex-col items-center justify-center px-4 py-10">
-        <div className="w-full max-w-md space-y-6">
-          <div className="text-center space-y-2">
-            <h1 className="font-display font-bold tracking-tight text-2xl sm:text-3xl text-white select-none">
-              REZZEXLICENCEDASHBOARD
-            </h1>
-            <p className="text-sm text-slate-400">
-              Checking if the site connection is secure
-            </p>
-          </div>
-
-          <div className="bg-[#0E071B] border border-fuchsia-500/35 rounded-2xl p-5 sm:p-6 space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <button
-                type="button"
-                onClick={handleRunHumanCheck}
-                disabled={checkState !== "idle"}
-                aria-label="Verify you are human"
-                className="flex items-center gap-3.5 text-left cursor-pointer disabled:cursor-default group"
-              >
-                <span
-                  className={`w-7 h-7 rounded-md border flex items-center justify-center transition-colors shrink-0 ${
-                    checkState === "verified"
-                      ? "bg-[#00FF38]/15 border-[#00FF38] text-[#00FF38]"
-                      : checkState === "verifying"
-                        ? "border-fuchsia-400 bg-[#170B2B]"
-                        : "border-fuchsia-500/45 bg-[#170B2B] group-hover:border-fuchsia-400"
-                  }`}
-                >
-                  {checkState === "verifying" && (
-                    <span className="w-4 h-4 rounded-full border-2 border-fuchsia-500/25 border-t-fuchsia-400 animate-spin" />
-                  )}
-                  {checkState === "verified" && <Check className="w-4 h-4 stroke-[3]" />}
-                </span>
-
-                <span className="text-sm font-medium text-slate-100">
-                  {checkState === "idle" && "Verify you are human"}
-                  {checkState === "verifying" && "Verifying..."}
-                  {checkState === "verified" && "Verification successful"}
-                </span>
-              </button>
-
-              <div className="text-right shrink-0">
-                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-orange-400">
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>Cloudflare</span>
-                </div>
-                <div className="text-[11px] font-mono text-slate-500 mt-0.5">Security</div>
-              </div>
-            </div>
-
-            {checkError && (
-              <div className="bg-red-950/60 border border-red-500/40 rounded-xl px-3 py-2 text-xs text-red-200">
-                {checkError}
-              </div>
-            )}
-
-            <div className="pt-3 border-t border-fuchsia-500/20 flex items-center justify-between text-[11px] font-mono text-slate-500">
-              <span>REZZEXLICENCEDASHBOARD needs to review your connection</span>
-              <span className="tabular-nums shrink-0 ml-2">Ray ID: {rayId}</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // Stage 2: 5-Second Security Validation (no login/skip button during validation)
+  // Stage 1: 5-Second Security Validation (no login/skip button during validation)
   if (stage === "validating") {
     const progressPct = Math.min(100, Math.round((elapsedMs / VALIDATION_DURATION_MS) * 100));
     const remainingSec = Math.max(0, (VALIDATION_DURATION_MS - elapsedMs) / 1000).toFixed(1);
@@ -324,7 +149,7 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
     );
   }
 
-  // Stage 3: Unified Customer & Admin Sign In (NO Create Account option)
+  // Stage 2: Unified Customer & Admin Sign In (NO Create Account option)
   return (
     <div className="min-h-screen bg-[#06030C] text-white flex flex-col items-center justify-center px-4 py-10">
       <div className="w-full max-w-md space-y-6">
