@@ -75,6 +75,12 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
       });
 
       const data = await parseJsonSafe<AuthSessionResponse>(res);
+      if (res.status === 404 && !data?.message) {
+        setLoginError(
+          "Sign-in API returned HTTP 404. Ensure this domain runs the Node.js server (npm start) or serverless /api functions rather than static dist/ hosting alone.",
+        );
+        return;
+      }
       if (!res.ok || data?.status !== "success" || !data?.token || !data?.user) {
         setLoginError(data?.message ?? `Sign-in failed (HTTP ${res.status}).`);
         return;

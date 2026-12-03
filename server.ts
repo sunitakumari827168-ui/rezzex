@@ -17,7 +17,11 @@ import type {
 
 const MSW_ENDPOINT = "https://mswpannel.shop/api/reseller_v1.php";
 const PORT = Number(process.env.PORT) || 3000;
-const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
+const SESSION_SECRET =
+  process.env.SESSION_SECRET?.trim() ||
+  (process.env.MSW_API_KEY?.trim()
+    ? crypto.createHmac("sha256", process.env.MSW_API_KEY.trim()).update("rezzex-session-v1").digest("hex")
+    : crypto.randomBytes(32).toString("hex"));
 const ENV_PASSCODE_SALT = crypto.randomBytes(16).toString("hex");
 
 interface CustomerRecord {
@@ -381,7 +385,7 @@ function validateBuyInput(raw: {
   };
 }
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: "256kb" }));
 
@@ -884,6 +888,12 @@ async function startServer() {
     res.status(404).json({ status: "error", message: "API endpoint not found." });
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+
   const serverDir = path.dirname(fileURLToPath(import.meta.url));
   const candidateDistDirs = [
     path.resolve(serverDir, "dist"),
@@ -930,7 +940,21 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error("Failed to start server:", err);
-  process.exit(1);
-});
+function isDirectEntrypoint(): boolean {
+  try {
+    const rawArg = process.argv[1];
+    if (!rawArg) return false;
+    const entryFile = fs.realpathSync(path.resolve(rawArg));
+    const currentFile = fs.realpathSync(fileURLToPath(import.meta.url));
+    return entryFile === currentFile;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectEntrypoint()) {
+  startServer().catch((err) => {
+    console.error("Failed to start server:", err);
+    process.exit(1);
+  });
+}
