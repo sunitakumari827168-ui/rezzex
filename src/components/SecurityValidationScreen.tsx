@@ -1,9 +1,15 @@
 import { useEffect, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
 import { Eye, EyeOff, Lock, User } from "lucide-react";
-import type { AuthSessionResponse, AuthUser } from "../types/reseller";
+import {
+  formatSupabaseAuthError,
+  isSupabaseConfigured,
+  resolveLoginEmail,
+  supabase,
+} from "../lib/supabase";
 
 interface SecurityValidationScreenProps {
-  onAuthenticated: (token: string, user: AuthUser) => void;
+  onAuthenticated: (session: Session) => void;
 }
 
 type GateStage = "validating" | "login";
@@ -16,14 +22,14 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
   // Stage 1: 5-second Security Validation
   const [elapsedMs, setElapsedMs] = useState(0);
 
-  // Stage 2: Unified Customer & Admin Login
-  const [username, setUsername] = useState("");
+  // Stage 2: Unified Supabase Sign In (No public Create Account option)
+  const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
-  // 5-second Security Validation timer (no skip/login option during validation)
+  // 5-second Security Validation timer (no login/skip button during validation)
   useEffect(() => {
     if (stage !== "validating") return;
     setElapsedMs(0);
@@ -40,55 +46,45 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
     return () => clearInterval(interval);
   }, [stage]);
 
-  const parseJsonSafe = async <T,>(res: Response): Promise<T | null> => {
-    const raw = await res.text();
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw) as T;
-    } catch {
-      return null;
-    }
-  };
-
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
 
-    if (!username.trim() || !password) {
-      setLoginError("Enter your username and password.");
+    if (!identifier.trim() || !password) {
+      setLoginError("Enter your username or email and password.");
       return;
     }
 
+    if (!isSupabaseConfigured || !supabase) {
+      setLoginError(
+        "Supabase authentication is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your environment variables.",
+      );
+      return;
+    }
+
+    const email = resolveLoginEmail(identifier);
     setSubmitting(true);
+
     try {
-      const res = await fetch("/api/auth/login", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({
-          username: username.trim(),
-          password,
-        }),
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email,
+        password,
       });
 
-      const data = await parseJsonSafe<AuthSessionResponse>(res);
-      if (res.status === 404 && !data?.message) {
-        setLoginError(
-          "Sign-in API returned HTTP 404. Ensure this domain runs the Node.js server (npm start) or serverless /api functions rather than static dist/ hosting alone.",
-        );
-        return;
-      }
-      if (!res.ok || data?.status !== "success" || !data?.token || !data?.user) {
-        setLoginError(data?.message ?? `Sign-in failed (HTTP ${res.status}).`);
+      if (error) {
+        setLoginError(formatSupabaseAuthError(error.message));
         return;
       }
 
-      onAuthenticated(data.token, data.user);
-    } catch {
-      setLoginError("Network error while signing in. Please retry.");
+      if (!data.session) {
+        setLoginError("Sign-in succeeded, but no active session was returned. Check email confirmation settings.");
+        return;
+      }
+
+      onAuthenticated(data.session);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : undefined;
+      setLoginError(formatSupabaseAuthError(msg));
     } finally {
       setSubmitting(false);
     }
@@ -155,7 +151,7 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
     );
   }
 
-  // Stage 2: Unified Customer & Admin Sign In (NO Create Account option)
+  // Stage 2: Supabase Sign In (NO Create Account option)
   return (
     <div className="min-h-screen bg-[#06030C] text-white flex flex-col items-center justify-center px-4 py-10">
       <div className="w-full max-w-md space-y-6">
@@ -175,13 +171,13 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
           <div className="space-y-1 text-center">
             <h2 className="font-display text-xl font-bold text-fuchsia-300">Sign In</h2>
             <p className="text-xs text-slate-400">
-              Accounts are issued by the store administrator. Enter your username and password.
+              Accounts are issued by the store administrator. Enter your credentials to continue.
             </p>
           </div>
 
           <div className="space-y-1.5">
             <label htmlFor="login-username" className="block text-xs font-medium text-slate-300">
-              Username
+              Username or Email
             </label>
             <div className="relative">
               <User className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -189,9 +185,9 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
                 id="login-username"
                 type="text"
                 autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="Enter username"
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                placeholder="Enter username or email"
                 autoFocus
                 className="w-full pl-10 pr-4 py-3 text-sm bg-[#170B2B] border border-fuchsia-500/35 rounded-xl text-white placeholder:text-slate-500 focus:outline-none focus:border-fuchsia-400"
               />

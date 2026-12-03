@@ -37,6 +37,7 @@ interface AuthenticatedRequest extends Request {
     username: string;
     role: "customer" | "admin";
     jti: string;
+    balance?: number;
   };
 }
 
@@ -172,9 +173,71 @@ function extractBearerToken(req: Request): string {
   return authHeader.slice(7).trim();
 }
 
-function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+async function verifySupabaseJwt(token: string): Promise<{
+  username: string;
+  role: "customer" | "admin";
+  jti: string;
+  balance?: number;
+} | null> {
+  const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "").trim();
+  const supabaseAnonKey = (
+    process.env.VITE_SUPABASE_ANON_KEY ??
+    process.env.SUPABASE_ANON_KEY ??
+    ""
+  ).trim();
+  if (!supabaseUrl || !supabaseAnonKey || !token) return null;
+
+  try {
+    const res = await fetch(`${supabaseUrl.replace(/\/+$/, "")}/auth/v1/user`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        apikey: supabaseAnonKey,
+      },
+    });
+    if (!res.ok) return null;
+
+    const sbUser = (await res.json()) as {
+      id?: string;
+      email?: string;
+      user_metadata?: { username?: unknown; role?: unknown; balance?: unknown };
+      app_metadata?: { role?: unknown };
+    };
+    if (!sbUser?.id) return null;
+
+    const metaName =
+      typeof sbUser.user_metadata?.username === "string"
+        ? sbUser.user_metadata.username.trim()
+        : "";
+    const emailLocal = typeof sbUser.email === "string" ? sbUser.email.split("@")[0] : "";
+    const username = metaName || emailLocal || "user";
+    const isAdmin =
+      sbUser.app_metadata?.role === "admin" ||
+      sbUser.user_metadata?.role === "admin" ||
+      username.toLowerCase() === getAdminUsername().toLowerCase();
+    const rawBal = Number(sbUser.user_metadata?.balance);
+    const balance = Number.isFinite(rawBal) && rawBal >= 0 ? roundUsdt(rawBal) : 0;
+
+    return {
+      username,
+      role: isAdmin ? "admin" : "customer",
+      jti: `sb:${sbUser.id}`,
+      balance,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveSession(token: string) {
+  if (!token) return null;
+  const local = verifySessionToken(token);
+  if (local) return local;
+  return verifySupabaseJwt(token);
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const token = extractBearerToken(req);
-  const session = token ? verifySessionToken(token) : null;
+  const session = await resolveSession(token);
   if (!session) {
     res.status(401).json({
       status: "error",
@@ -187,9 +250,9 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
   next();
 }
 
-function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const token = extractBearerToken(req);
-  const session = token ? verifySessionToken(token) : null;
+  const session = await resolveSession(token);
   if (!session) {
     res.status(401).json({
       status: "error",
@@ -482,6 +545,17 @@ export function createApiApp(): express.Express {
 
     const customer = customers.get(session.username.toLowerCase());
     if (!customer) {
+      if (session.jti.startsWith("sb:")) {
+        res.json({
+          status: "success",
+          user: {
+            username: session.username,
+            role: "customer",
+            balance: session.balance ?? 0,
+          },
+        });
+        return;
+      }
       res.status(401).json({ status: "error", message: "Customer account no longer exists." });
       return;
     }

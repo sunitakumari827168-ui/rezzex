@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
 import { Crown, LogOut, RefreshCw, Wallet } from "lucide-react";
 import { AdminPanelView } from "./components/AdminPanelView";
 import { KeyGeneratorView } from "./components/KeyGeneratorView";
 import { OrderLedgerView } from "./components/OrderLedgerView";
 import { SecurityValidationScreen } from "./components/SecurityValidationScreen";
+import { mapSupabaseSessionToUser, supabase } from "./lib/supabase";
 import type {
   AuthUser,
   CatalogProduct,
@@ -13,9 +15,20 @@ import type {
 
 type ActiveTab = "generator" | "orders" | "admin";
 
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  const raw = await res.text();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
-  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [checkingSession, setCheckingSession] = useState<boolean>(Boolean(supabase));
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("generator");
   const [products, setProducts] = useState<CatalogProduct[]>([]);
@@ -24,13 +37,69 @@ export default function App() {
   const [loadingSync, setLoadingSync] = useState<boolean>(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
+  const authToken = session?.access_token ?? null;
+
+  const applyAuthenticatedSession = useCallback((nextSession: Session) => {
+    const mappedUser = mapSupabaseSessionToUser(nextSession);
+    setSession(nextSession);
+    setUser(mappedUser);
+    setActiveTab((prev) => {
+      if (prev === "admin" && mappedUser.role !== "admin") return "generator";
+      return mappedUser.role === "admin" && prev === "generator" ? "admin" : prev;
+    });
+  }, []);
+
   const clearSession = useCallback(() => {
-    setAuthToken(null);
+    setSession(null);
     setUser(null);
     setProducts([]);
     setOrders([]);
+    setCatalogError(null);
     setActiveTab("generator");
   }, []);
+
+  // Hydrate and subscribe to active Supabase session
+  useEffect(() => {
+    if (!supabase) {
+      setCheckingSession(false);
+      return;
+    }
+
+    let mounted = true;
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!mounted) return;
+        if (data.session) {
+          const mapped = mapSupabaseSessionToUser(data.session);
+          setSession(data.session);
+          setUser(mapped);
+          setActiveTab(mapped.role === "admin" ? "admin" : "generator");
+        }
+      })
+      .finally(() => {
+        if (mounted) setCheckingSession(false);
+      });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!mounted) return;
+      if (event === "SIGNED_OUT" || !nextSession) {
+        clearSession();
+        return;
+      }
+      const mapped = mapSupabaseSessionToUser(nextSession);
+      setSession(nextSession);
+      setUser(mapped);
+      if (event === "SIGNED_IN") {
+        setActiveTab(mapped.role === "admin" ? "admin" : "generator");
+      }
+    });
+
+    return () => {
+      mounted = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, [clearSession]);
 
   const syncStoreData = useCallback(
     async (forceCatalog = false) => {
@@ -55,33 +124,38 @@ export default function App() {
         ]);
 
         if (meRes.status === 401 || catRes.status === 401 || ordRes.status === 401) {
+          if (supabase) {
+            await supabase.auth.signOut();
+          }
           clearSession();
           return;
         }
 
-        const meData = (await meRes.json()) as { status: string; user?: AuthUser };
-        if (meData.status === "success" && meData.user) {
+        const meData = await parseJsonSafe<{ status: string; user?: AuthUser }>(meRes);
+        if (meData?.status === "success" && meData.user) {
           setUser(meData.user);
         }
 
-        const catData = (await catRes.json()) as CatalogResponse;
-        if (typeof catData.storefrontEnabled === "boolean") {
+        const catData = await parseJsonSafe<CatalogResponse>(catRes);
+        if (catData && typeof catData.storefrontEnabled === "boolean") {
           setStorefrontEnabled(catData.storefrontEnabled);
         }
 
-        if (catData.status === "success" && Array.isArray(catData.products)) {
+        if (catData?.status === "success" && Array.isArray(catData.products)) {
           setProducts(catData.products);
         } else {
           setProducts([]);
-          setCatalogError(catData.message ?? "Unable to load product panels.");
+          setCatalogError(
+            catData?.message ?? "Storefront catalog service is currently unavailable.",
+          );
         }
 
-        const ordData = (await ordRes.json()) as { status: string; orders?: DeliveredOrder[] };
-        if (ordData.status === "success" && Array.isArray(ordData.orders)) {
+        const ordData = await parseJsonSafe<{ status: string; orders?: DeliveredOrder[] }>(ordRes);
+        if (ordData?.status === "success" && Array.isArray(ordData.orders)) {
           setOrders(ordData.orders);
         }
       } catch {
-        setCatalogError("Failed to connect to the storefront server.");
+        setCatalogError("Unable to reach storefront catalog service.");
       } finally {
         setLoadingSync(false);
       }
@@ -96,12 +170,9 @@ export default function App() {
   }, [authToken, syncStoreData]);
 
   const handleSignOut = async () => {
-    if (authToken) {
+    if (supabase) {
       try {
-        await fetch("/api/auth/logout", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
+        await supabase.auth.signOut();
       } catch {
         // Ignore network errors on sign out
       }
@@ -109,13 +180,19 @@ export default function App() {
     clearSession();
   };
 
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen bg-black text-white flex items-center justify-center px-4">
+        <div className="w-10 h-10 rounded-full border-[3px] border-[#00FF38]/20 border-t-[#00FF38] animate-spin" />
+      </div>
+    );
+  }
+
   if (!authToken || !user) {
     return (
       <SecurityValidationScreen
-        onAuthenticated={(newToken, loggedInUser) => {
-          setAuthToken(newToken);
-          setUser(loggedInUser);
-          setActiveTab(loggedInUser.role === "admin" ? "admin" : "generator");
+        onAuthenticated={(nextSession) => {
+          applyAuthenticatedSession(nextSession);
         }}
       />
     );
@@ -249,7 +326,7 @@ export default function App() {
             user={user}
             onRefreshCatalog={() => syncStoreData(true)}
             onOrderCompleted={handleOrderCompleted}
-            onUnauthorized={clearSession}
+            onUnauthorized={handleSignOut}
           />
         )}
 
@@ -263,7 +340,7 @@ export default function App() {
         {activeTab === "admin" && user.role === "admin" && (
           <AdminPanelView
             authToken={authToken}
-            onUnauthorized={clearSession}
+            onUnauthorized={handleSignOut}
             onCatalogChanged={() => syncStoreData(true)}
           />
         )}
