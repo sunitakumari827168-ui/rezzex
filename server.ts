@@ -1,6 +1,8 @@
 import "dotenv/config";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import type {
@@ -874,6 +876,23 @@ async function startServer() {
     res.json({ status: "success", storefrontEnabled });
   });
 
+  app.get("/favicon.ico", (_req: Request, res: Response) => {
+    res.status(204).end();
+  });
+
+  app.all("/api/*", (_req: Request, res: Response) => {
+    res.status(404).json({ status: "error", message: "API endpoint not found." });
+  });
+
+  const serverDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidateDistDirs = [
+    path.resolve(serverDir, "dist"),
+    path.resolve(process.cwd(), "dist"),
+  ];
+  const distDir =
+    candidateDistDirs.find((dir) => fs.existsSync(path.join(dir, "index.html"))) ?? candidateDistDirs[0];
+  const distIndexPath = path.join(distDir, "index.html");
+
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -882,10 +901,27 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), "dist");
-    app.use(express.static(distDir));
-    app.get("*", (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, "index.html"));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(".html")) {
+            res.setHeader("Cache-Control", "no-store, max-age=0");
+          }
+        },
+      }),
+    );
+    app.get("*", (req: Request, res: Response) => {
+      if (req.path.startsWith("/assets/")) {
+        res.status(404).send("Asset not found");
+        return;
+      }
+      if (!fs.existsSync(distIndexPath)) {
+        res.status(404).send("Application build not found. Run npm run build.");
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store, max-age=0");
+      res.sendFile(distIndexPath);
     });
   }
 
