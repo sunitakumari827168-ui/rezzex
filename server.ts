@@ -396,8 +396,13 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "256kb" }));
 
-  // Cloudflare-style human verification token endpoint
-  app.post("/api/auth/verify-human", (_req: Request, res: Response) => {
+  app.get("/api/health", (_req: Request, res: Response) => {
+    res.json({ status: "ok" });
+  });
+
+  // Cloudflare-style human verification token endpoint (supports POST & GET)
+  app.all("/api/auth/verify-human", (_req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
     res.json({
       status: "success",
       humanToken: createHumanToken(),

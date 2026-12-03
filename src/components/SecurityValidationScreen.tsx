@@ -49,20 +49,82 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
     return () => clearInterval(interval);
   }, [stage]);
 
+  const parseJsonSafe = async <T,>(res: Response): Promise<T | null> => {
+    const raw = await res.text();
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  };
+
   const handleRunHumanCheck = useCallback(async () => {
     if (checkState !== "idle") return;
     setCheckState("verifying");
     setCheckError(null);
 
+    const verifyViaPost = async () => {
+      const res = await fetch("/api/auth/verify-human", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+      const data = await parseJsonSafe<{ status?: string; humanToken?: string; message?: string }>(res);
+      return { res, data };
+    };
+
+    const verifyViaGet = async () => {
+      const res = await fetch(`/api/auth/verify-human?t=${Date.now()}`, {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      const data = await parseJsonSafe<{ status?: string; humanToken?: string; message?: string }>(res);
+      return { res, data };
+    };
+
     try {
-      const [res] = await Promise.all([
-        fetch("/api/auth/verify-human", { method: "POST" }),
-        new Promise((resolve) => setTimeout(resolve, 650)),
-      ]);
-      const data = (await res.json()) as { status: string; humanToken?: string; message?: string };
-      if (!res.ok || data.status !== "success" || !data.humanToken) {
+      const minWait = new Promise((resolve) => setTimeout(resolve, 650));
+
+      let attempt: {
+        res: Response;
+        data: { status?: string; humanToken?: string; message?: string } | null;
+      } | null = null;
+
+      try {
+        attempt = await verifyViaPost();
+      } catch {
+        attempt = null;
+      }
+
+      if (!attempt || !attempt.res.ok || attempt.data?.status !== "success" || !attempt.data?.humanToken) {
+        try {
+          attempt = await verifyViaGet();
+        } catch {
+          // Keep previous attempt if GET threw
+        }
+      }
+
+      await minWait;
+
+      if (!attempt) {
         setCheckState("idle");
-        setCheckError(data.message ?? "Verification failed. Please try again.");
+        setCheckError("Unable to reach verification server. Please retry.");
+        return;
+      }
+
+      const { res, data } = attempt;
+      if (!res.ok || data?.status !== "success" || !data?.humanToken) {
+        setCheckState("idle");
+        setCheckError(
+          data?.message ?? `Verification failed (HTTP ${res.status}). Please retry.`,
+        );
         return;
       }
 
@@ -97,7 +159,11 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
     try {
       const res = await fetch("/api/auth/login", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
         body: JSON.stringify({
           username: username.trim(),
           password,
@@ -105,23 +171,23 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
         }),
       });
 
-      const data = (await res.json()) as AuthSessionResponse;
+      const data = await parseJsonSafe<AuthSessionResponse>(res);
       if (res.status === 403) {
         setHumanToken("");
         setCheckState("idle");
         setStage("cloudflare");
-        setCheckError(data.message ?? "Human verification expired. Please verify again.");
+        setCheckError(data?.message ?? "Human verification expired. Please verify again.");
         return;
       }
 
-      if (!res.ok || data.status !== "success" || !data.token || !data.user) {
-        setLoginError(data.message ?? "Invalid username or password.");
+      if (!res.ok || data?.status !== "success" || !data?.token || !data?.user) {
+        setLoginError(data?.message ?? `Sign-in failed (HTTP ${res.status}).`);
         return;
       }
 
       onAuthenticated(data.token, data.user);
     } catch {
-      setLoginError("Network error while signing in.");
+      setLoginError("Network error while signing in. Please retry.");
     } finally {
       setSubmitting(false);
     }
