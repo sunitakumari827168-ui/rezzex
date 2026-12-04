@@ -1,5 +1,18 @@
-import { createApiApp } from "../server-api.ts";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createApiApp } from "../server-api.js";
 
 const app = createApiApp();
 
-export default app;
+export default function handler(req: IncomingMessage, res: ServerResponse): void {
+  // Vercel's Node runtime may attach a getter-only `req.body`; remove it when
+  // unconfigured for assignment so Express's json body parser can assign `req.body`.
+  const bodyDesc = Object.getOwnPropertyDescriptor(req, "body");
+  if (bodyDesc && !bodyDesc.set && bodyDesc.configurable) {
+    delete (req as IncomingMessage & { body?: unknown }).body;
+  }
+
+  app(
+    req as Parameters<typeof app>[0],
+    res as Parameters<typeof app>[1],
+  );
+}

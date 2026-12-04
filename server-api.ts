@@ -10,7 +10,7 @@ import type {
   CatalogResponse,
   CustomerSummary,
   DeliveredOrder,
-} from "./src/types/reseller.ts";
+} from "./src/types/reseller.js";
 
 const MSW_ENDPOINT = "https://mswpannel.shop/api/reseller_v1.php";
 const SESSION_SECRET =
@@ -429,7 +429,7 @@ async function callMswApi<T extends { status: string; message?: string; code?: s
       status: "error",
       code: "MISSING_API_KEY",
       message:
-        "MSW_API_KEY is not configured in hosting environment variables. Add MSW_API_KEY in Netlify / AI Studio environment settings to load products and generate keys.",
+        "MSW_API_KEY is not configured in hosting environment variables. Add MSW_API_KEY in Vercel / hosting environment settings to load products and generate keys.",
     } as T;
   }
 
@@ -609,7 +609,17 @@ export function createApiApp(): express.Express {
     }
 
     const prefix = "/api/supabase-proxy";
-    const subPath = req.originalUrl.startsWith(prefix) ? req.originalUrl.slice(prefix.length) : "";
+    const rawSubPath = req.originalUrl.startsWith(prefix) ? req.originalUrl.slice(prefix.length) : "";
+    let subPath = rawSubPath;
+    const qIdx = rawSubPath.indexOf("?");
+    if (qIdx !== -1) {
+      const basePath = rawSubPath.slice(0, qIdx);
+      const searchParams = new URLSearchParams(rawSubPath.slice(qIdx + 1));
+      searchParams.delete("...route");
+      searchParams.delete("route");
+      const cleanedQuery = searchParams.toString();
+      subPath = cleanedQuery ? `${basePath}?${cleanedQuery}` : basePath;
+    }
     if (
       (!subPath.startsWith("/auth/v1/") && !subPath.startsWith("/rest/v1/")) ||
       subPath.includes("..")
