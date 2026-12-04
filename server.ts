@@ -38,6 +38,8 @@ interface AuthenticatedRequest extends Request {
     role: "customer" | "admin";
     jti: string;
     balance?: number;
+    email?: string;
+    token?: string;
   };
 }
 
@@ -173,11 +175,81 @@ function extractBearerToken(req: Request): string {
   return authHeader.slice(7).trim();
 }
 
+async function fetchServerSupabaseWalletBalance(
+  email: string,
+  userToken: string,
+): Promise<number | null> {
+  const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
+  const supabaseAnonKey = (
+    process.env.VITE_SUPABASE_ANON_KEY ??
+    process.env.SUPABASE_ANON_KEY ??
+    ""
+  ).trim();
+  const normalized = email.trim().toLowerCase();
+  if (!supabaseUrl || !supabaseAnonKey || !normalized || !userToken) return null;
+
+  try {
+    const res = await fetch(
+      `${supabaseUrl}/rest/v1/wallets?email=ilike.${encodeURIComponent(normalized)}&select=balance&limit=1`,
+      {
+        headers: {
+          Authorization: `Bearer ${userToken}`,
+          apikey: supabaseAnonKey,
+          Accept: "application/json",
+        },
+      },
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{ balance?: unknown }>;
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    const num = Number(rows[0]?.balance);
+    return Number.isFinite(num) && num >= 0 ? roundUsdt(num) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function deductServerSupabaseWallet(
+  amount: number,
+  userToken: string,
+): Promise<number | null> {
+  const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
+  const supabaseAnonKey = (
+    process.env.VITE_SUPABASE_ANON_KEY ??
+    process.env.SUPABASE_ANON_KEY ??
+    ""
+  ).trim();
+  if (!supabaseUrl || !supabaseAnonKey || !userToken) return null;
+
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/rpc/deduct_my_wallet`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${userToken}`,
+        apikey: supabaseAnonKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ p_amount: amount }),
+    });
+    if (!res.ok) return null;
+    const nextBal = Number(await res.json());
+    return Number.isFinite(nextBal) && nextBal >= 0 ? roundUsdt(nextBal) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function verifySupabaseJwt(token: string): Promise<{
   username: string;
   role: "customer" | "admin";
   jti: string;
   balance?: number;
+  email?: string;
+  token?: string;
 } | null> {
   const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "").trim();
   const supabaseAnonKey = (
@@ -213,15 +285,22 @@ async function verifySupabaseJwt(token: string): Promise<{
     const isAdmin =
       sbUser.app_metadata?.role === "admin" ||
       sbUser.user_metadata?.role === "admin" ||
+      username.toLowerCase() === "atulay" ||
       username.toLowerCase() === getAdminUsername().toLowerCase();
     const rawBal = Number(sbUser.user_metadata?.balance);
-    const balance = Number.isFinite(rawBal) && rawBal >= 0 ? roundUsdt(rawBal) : 0;
+    const metaBalance = Number.isFinite(rawBal) && rawBal >= 0 ? roundUsdt(rawBal) : 0;
+    const walletBalance =
+      !isAdmin && sbUser.email
+        ? await fetchServerSupabaseWalletBalance(sbUser.email, token)
+        : null;
 
     return {
       username,
       role: isAdmin ? "admin" : "customer",
       jti: `sb:${sbUser.id}`,
-      balance,
+      balance: walletBalance ?? metaBalance,
+      email: sbUser.email,
+      token,
     };
   } catch {
     return null;
@@ -456,12 +535,93 @@ export function createApiApp(): express.Express {
     res.json({ status: "ok" });
   });
 
-  // Public auth status
+  // Public auth status & browser-safe Supabase config
   app.get("/api/auth/status", (_req: Request, res: Response) => {
     res.json({
       envConfigured: Boolean(getEnvAdminPasscode()),
       adminSetupRequired: false,
     });
+  });
+
+  app.get("/api/auth/config", (_req: Request, res: Response) => {
+    const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
+      .trim()
+      .replace(/\/+$/, "");
+    const supabaseAnonKey = (
+      process.env.VITE_SUPABASE_ANON_KEY ??
+      process.env.SUPABASE_ANON_KEY ??
+      ""
+    ).trim();
+    res.json({
+      supabaseUrl,
+      supabaseAnonKey,
+    });
+  });
+
+  // Safe fallback proxy for Supabase Auth & REST when client networks/ISPs block *.supabase.co
+  app.all("/api/supabase-proxy/*", async (req: Request, res: Response) => {
+    const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
+      .trim()
+      .replace(/\/+$/, "");
+    const supabaseAnonKey = (
+      process.env.VITE_SUPABASE_ANON_KEY ??
+      process.env.SUPABASE_ANON_KEY ??
+      ""
+    ).trim();
+
+    if (!supabaseUrl || !supabaseAnonKey) {
+      res.status(503).json({ message: "Supabase configuration is missing on server." });
+      return;
+    }
+
+    const prefix = "/api/supabase-proxy";
+    const subPath = req.originalUrl.startsWith(prefix) ? req.originalUrl.slice(prefix.length) : "";
+    if (
+      (!subPath.startsWith("/auth/v1/") && !subPath.startsWith("/rest/v1/")) ||
+      subPath.includes("..")
+    ) {
+      res.status(400).json({ message: "Unsupported Supabase proxy path." });
+      return;
+    }
+
+    const forwardHeaders: Record<string, string> = {
+      apikey: typeof req.headers.apikey === "string" ? req.headers.apikey : supabaseAnonKey,
+      Accept: typeof req.headers.accept === "string" ? req.headers.accept : "application/json",
+    };
+    for (const headerName of [
+      "authorization",
+      "content-type",
+      "prefer",
+      "x-client-info",
+      "x-supabase-api-version",
+    ]) {
+      const val = req.headers[headerName];
+      if (typeof val === "string" && val.length > 0) {
+        forwardHeaders[headerName] = val;
+      }
+    }
+
+    const hasBody = !["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase());
+    const bodyPayload =
+      hasBody && req.body !== undefined && Object.keys(req.body).length > 0
+        ? JSON.stringify(req.body)
+        : undefined;
+
+    try {
+      const upstreamRes = await fetch(`${supabaseUrl}${subPath}`, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: bodyPayload,
+      });
+      const contentType = upstreamRes.headers.get("content-type");
+      if (contentType) {
+        res.setHeader("Content-Type", contentType);
+      }
+      const text = await upstreamRes.text();
+      res.status(upstreamRes.status).send(text);
+    } catch {
+      res.status(502).json({ message: "Failed to reach Supabase upstream from server." });
+    }
   });
 
   // Unified Login (Admin ATULAY or Admin-Created Customers; No public registration)
@@ -678,19 +838,37 @@ export function createApiApp(): express.Express {
     const totalUsdt = roundUsdt(unitUsdt * validated.quantity);
 
     let customerRecord: CustomerRecord | undefined;
+    let isSupabaseCustomer = false;
+    let supabaseBalance: number | null = null;
     if (!isAdmin) {
-      customerRecord = customers.get(session.username.toLowerCase());
-      if (!customerRecord) {
-        res.status(401).json({ status: "error", message: "Customer account not found." });
-        return;
-      }
-      if (customerRecord.balance < totalUsdt) {
-        res.status(400).json({
-          status: "error",
-          code: "INSUFFICIENT_CUSTOMER_BALANCE",
-          message: `Insufficient USDT balance. Required $${totalUsdt.toFixed(2)} USDT, available $${customerRecord.balance.toFixed(2)} USDT. Contact your administrator to add funds.`,
-        });
-        return;
+      if (session.jti.startsWith("sb:") && session.email && session.token) {
+        isSupabaseCustomer = true;
+        supabaseBalance =
+          (await fetchServerSupabaseWalletBalance(session.email, session.token)) ??
+          session.balance ??
+          0;
+        if (supabaseBalance < totalUsdt) {
+          res.status(400).json({
+            status: "error",
+            code: "INSUFFICIENT_CUSTOMER_BALANCE",
+            message: `Insufficient USDT balance. Required $${totalUsdt.toFixed(2)} USDT, available $${supabaseBalance.toFixed(2)} USDT. Contact your administrator to add funds.`,
+          });
+          return;
+        }
+      } else {
+        customerRecord = customers.get(session.username.toLowerCase());
+        if (!customerRecord) {
+          res.status(401).json({ status: "error", message: "Customer account not found." });
+          return;
+        }
+        if (customerRecord.balance < totalUsdt) {
+          res.status(400).json({
+            status: "error",
+            code: "INSUFFICIENT_CUSTOMER_BALANCE",
+            message: `Insufficient USDT balance. Required $${totalUsdt.toFixed(2)} USDT, available $${customerRecord.balance.toFixed(2)} USDT. Contact your administrator to add funds.`,
+          });
+          return;
+        }
       }
     }
 
@@ -718,8 +896,14 @@ export function createApiApp(): express.Express {
           : [];
     const primaryKey = keys[0] ?? "";
 
+    let updatedCustomerBalance: number | undefined = customerRecord?.balance;
     if (customerRecord) {
       customerRecord.balance = roundUsdt(Math.max(0, customerRecord.balance - totalUsdt));
+      updatedCustomerBalance = customerRecord.balance;
+    } else if (isSupabaseCustomer && session.token) {
+      const deducted = await deductServerSupabaseWallet(totalUsdt, session.token);
+      updatedCustomerBalance =
+        deducted ?? roundUsdt(Math.max(0, (supabaseBalance ?? 0) - totalUsdt));
     }
 
     const order: DeliveredOrder = {
@@ -752,7 +936,7 @@ export function createApiApp(): express.Express {
       duration: order.duration,
       key: primaryKey,
       keys,
-      customer_balance: customerRecord?.balance,
+      customer_balance: updatedCustomerBalance,
       remaining_balance:
         isAdmin && typeof data.remaining_balance === "number"
           ? roundUsdt((data.remaining_balance / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER)

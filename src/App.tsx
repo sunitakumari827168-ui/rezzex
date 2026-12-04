@@ -5,7 +5,12 @@ import { AdminPanelView } from "./components/AdminPanelView";
 import { KeyGeneratorView } from "./components/KeyGeneratorView";
 import { OrderLedgerView } from "./components/OrderLedgerView";
 import { SecurityValidationScreen } from "./components/SecurityValidationScreen";
-import { mapSupabaseSessionToUser, supabase } from "./lib/supabase";
+import {
+  ensureSupabaseClient,
+  fetchSupabaseWalletBalance,
+  mapSupabaseSessionToUser,
+  supabase,
+} from "./lib/supabase";
 import type {
   AuthUser,
   CatalogProduct,
@@ -28,7 +33,7 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [checkingSession, setCheckingSession] = useState<boolean>(Boolean(supabase));
+  const [checkingSession, setCheckingSession] = useState<boolean>(true);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("generator");
   const [products, setProducts] = useState<CatalogProduct[]>([]);
@@ -47,6 +52,15 @@ export default function App() {
       if (prev === "admin" && mappedUser.role !== "admin") return "generator";
       return mappedUser.role === "admin" && prev === "generator" ? "admin" : prev;
     });
+    if (supabase && nextSession.user.email) {
+      fetchSupabaseWalletBalance(supabase, nextSession.user.email).then((sbBal) => {
+        if (typeof sbBal === "number") {
+          setUser((prev) =>
+            prev && prev.role === "customer" ? { ...prev, balance: sbBal } : prev,
+          );
+        }
+      });
+    }
   }, []);
 
   const clearSession = useCallback(() => {
@@ -60,44 +74,51 @@ export default function App() {
 
   // Hydrate and subscribe to active Supabase session
   useEffect(() => {
-    if (!supabase) {
-      setCheckingSession(false);
-      return;
-    }
-
     let mounted = true;
-    supabase.auth
-      .getSession()
-      .then(({ data }) => {
+    let unsubscribe: (() => void) | undefined;
+
+    (async () => {
+      try {
+        const client = await ensureSupabaseClient();
+        if (!mounted || !client) return;
+
+        const { data } = await client.auth.getSession();
         if (!mounted) return;
         if (data.session) {
-          const mapped = mapSupabaseSessionToUser(data.session);
-          setSession(data.session);
-          setUser(mapped);
-          setActiveTab(mapped.role === "admin" ? "admin" : "generator");
+          applyAuthenticatedSession(data.session);
         }
-      })
-      .finally(() => {
-        if (mounted) setCheckingSession(false);
-      });
 
-    const { data: authListener } = supabase.auth.onAuthStateChange((event, nextSession) => {
-      if (!mounted) return;
-      if (event === "SIGNED_OUT" || !nextSession) {
-        clearSession();
-        return;
+        const { data: authListener } = client.auth.onAuthStateChange((event, nextSession) => {
+          if (!mounted) return;
+          if (event === "SIGNED_OUT" || !nextSession) {
+            clearSession();
+            return;
+          }
+          const mapped = mapSupabaseSessionToUser(nextSession);
+          setSession(nextSession);
+          setUser(mapped);
+          fetchSupabaseWalletBalance(client, nextSession.user.email).then((sbBal) => {
+            if (mounted && typeof sbBal === "number") {
+              setUser((prev) =>
+                prev && prev.role === "customer" ? { ...prev, balance: sbBal } : prev,
+              );
+            }
+          });
+          if (event === "SIGNED_IN") {
+            setActiveTab(mapped.role === "admin" ? "admin" : "generator");
+          }
+        });
+        unsubscribe = () => authListener.subscription.unsubscribe();
+      } catch {
+        // Leave user unauthenticated on boot failure
+      } finally {
+        if (mounted) setCheckingSession(false);
       }
-      const mapped = mapSupabaseSessionToUser(nextSession);
-      setSession(nextSession);
-      setUser(mapped);
-      if (event === "SIGNED_IN") {
-        setActiveTab(mapped.role === "admin" ? "admin" : "generator");
-      }
-    });
+    })();
 
     return () => {
       mounted = false;
-      authListener.subscription.unsubscribe();
+      unsubscribe?.();
     };
   }, [clearSession]);
 
@@ -125,15 +146,37 @@ export default function App() {
 
         if (meRes.status === 401 || catRes.status === 401 || ordRes.status === 401) {
           if (supabase) {
-            await supabase.auth.signOut();
+            const { error: sbErr } = await supabase.auth.getUser();
+            if (sbErr) {
+              await supabase.auth.signOut();
+              clearSession();
+              return;
+            }
           }
-          clearSession();
+          setCatalogError("Storefront backend could not verify this session.");
           return;
         }
 
         const meData = await parseJsonSafe<{ status: string; user?: AuthUser }>(meRes);
-        if (meData?.status === "success" && meData.user) {
-          setUser(meData.user);
+        let nextUser: AuthUser | null =
+          meData?.status === "success" && meData.user ? meData.user : null;
+
+        if (session?.user?.email && (nextUser?.role ?? user?.role) !== "admin") {
+          const sbClient = supabase ?? (await ensureSupabaseClient());
+          if (sbClient) {
+            const sbBal = await fetchSupabaseWalletBalance(sbClient, session.user.email);
+            if (typeof sbBal === "number") {
+              nextUser = nextUser
+                ? { ...nextUser, balance: sbBal }
+                : user
+                  ? { ...user, balance: sbBal }
+                  : null;
+            }
+          }
+        }
+
+        if (nextUser) {
+          setUser(nextUser);
         }
 
         const catData = await parseJsonSafe<CatalogResponse>(catRes);
@@ -170,9 +213,10 @@ export default function App() {
   }, [authToken, syncStoreData]);
 
   const handleSignOut = async () => {
-    if (supabase) {
+    const client = supabase ?? (await ensureSupabaseClient());
+    if (client) {
       try {
-        await supabase.auth.signOut();
+        await client.auth.signOut();
       } catch {
         // Ignore network errors on sign out
       }

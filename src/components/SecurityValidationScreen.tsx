@@ -2,10 +2,9 @@ import { useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { Eye, EyeOff, Lock, User } from "lucide-react";
 import {
+  ensureSupabaseClient,
   formatSupabaseAuthError,
-  isSupabaseConfigured,
   resolveLoginEmail,
-  supabase,
 } from "../lib/supabase";
 
 interface SecurityValidationScreenProps {
@@ -55,36 +54,39 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
       return;
     }
 
-    if (!isSupabaseConfigured || !supabase) {
-      setLoginError(
-        "Supabase authentication is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your environment variables.",
-      );
-      return;
-    }
-
-    const email = resolveLoginEmail(identifier);
     setSubmitting(true);
 
     try {
-      const { data, error } = await supabase.auth.signInWithPassword({
+      const client = await ensureSupabaseClient();
+      if (!client) {
+        setLoginError(
+          "Supabase authentication is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your environment variables.",
+        );
+        return;
+      }
+
+      const email = resolveLoginEmail(identifier);
+      const { data, error } = await client.auth.signInWithPassword({
         email,
         password,
       });
 
       if (error) {
-        setLoginError(formatSupabaseAuthError(error.message));
+        setLoginError(formatSupabaseAuthError(error.message, identifier));
         return;
       }
 
       if (!data.session) {
-        setLoginError("Sign-in succeeded, but no active session was returned. Check email confirmation settings.");
+        setLoginError(
+          "Sign-in succeeded, but no active session was returned. Check email confirmation settings.",
+        );
         return;
       }
 
       onAuthenticated(data.session);
     } catch (err) {
       const msg = err instanceof Error ? err.message : undefined;
-      setLoginError(formatSupabaseAuthError(msg));
+      setLoginError(formatSupabaseAuthError(msg, identifier));
     } finally {
       setSubmitting(false);
     }
@@ -171,13 +173,13 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
           <div className="space-y-1 text-center">
             <h2 className="font-display text-xl font-bold text-fuchsia-300">Sign In</h2>
             <p className="text-xs text-slate-400">
-              Accounts are issued by the store administrator. Enter your credentials to continue.
+              Sign in with your Supabase account email or assigned username.
             </p>
           </div>
 
           <div className="space-y-1.5">
             <label htmlFor="login-username" className="block text-xs font-medium text-slate-300">
-              Username or Email
+              Email or Username
             </label>
             <div className="relative">
               <User className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -187,7 +189,7 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
                 autoComplete="username"
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="Enter username or email"
+                placeholder="Enter email or username"
                 autoFocus
                 className="w-full pl-10 pr-4 py-3 text-sm bg-[#170B2B] border border-fuchsia-500/35 rounded-xl text-white placeholder:text-slate-500 focus:outline-none focus:border-fuchsia-400"
               />

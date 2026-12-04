@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, Copy, Plus, RefreshCw, Shield, Trash2, UserPlus } from "lucide-react";
+import { Check, Copy, Database, Minus, Plus, RefreshCw, Shield, Trash2, UserPlus } from "lucide-react";
+import {
+  ensureSupabaseClient,
+  isMissingWalletsTableError,
+  resolveLoginEmail,
+  WALLETS_SETUP_SQL,
+  type SupabaseWalletRow,
+} from "../lib/supabase";
 import type {
   AdminProductItem,
   BalanceResponse,
@@ -29,16 +36,34 @@ interface AdminOverviewResponse {
   orders: DeliveredOrder[];
 }
 
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  const raw = await res.text();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
 export function AdminPanelView({
   authToken,
   onUnauthorized,
   onCatalogChanged,
 }: AdminPanelViewProps) {
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
+  const [backendAvailable, setBackendAvailable] = useState<boolean>(true);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
 
-  // Create customer account form
+  // Supabase persistent wallets state
+  const [sbWallets, setSbWallets] = useState<SupabaseWalletRow[]>([]);
+  const [sbWalletsReady, setSbWalletsReady] = useState<boolean>(false);
+  const [sbNeedsSetup, setSbNeedsSetup] = useState<boolean>(false);
+  const [sbError, setSbError] = useState<string | null>(null);
+  const [copiedSql, setCopiedSql] = useState<boolean>(false);
+
+  // Add / top-up wallet form
   const [newUsername, setNewUsername] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [newBalanceUsdt, setNewBalanceUsdt] = useState("10");
@@ -57,10 +82,50 @@ export function AdminPanelView({
   const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
+  const loadSupabaseWallets = useCallback(async () => {
+    const client = await ensureSupabaseClient();
+    if (!client) return;
+
+    setSbError(null);
+    const { data, error } = await client
+      .from("wallets")
+      .select("email, username, balance, updated_at")
+      .order("updated_at", { ascending: false });
+
+    if (error) {
+      if (isMissingWalletsTableError(error)) {
+        setSbNeedsSetup(true);
+        setSbWalletsReady(false);
+        if ((error.message ?? "").toLowerCase().includes("permission denied")) {
+          setSbError(
+            "Permission denied on table wallets. Click 'Copy SQL' below, run the updated SQL (which includes GRANT permissions) in Supabase SQL Editor, then click Recheck.",
+          );
+        }
+      } else {
+        setSbError(error.message);
+        setSbWalletsReady(false);
+      }
+      return;
+    }
+
+    setSbNeedsSetup(false);
+    setSbWalletsReady(true);
+    setSbWallets(
+      (data ?? []).map((row) => ({
+        email: String(row.email),
+        username: String(row.username),
+        balance: Math.round((Number(row.balance) || 0) * 100) / 100,
+        updated_at: String(row.updated_at ?? ""),
+      })),
+    );
+  }, []);
+
   const loadOverview = useCallback(async () => {
     setLoadingOverview(true);
     setOverviewError(null);
     try {
+      await loadSupabaseWallets();
+
       const res = await fetch("/api/admin/overview", {
         headers: { Authorization: `Bearer ${authToken}` },
       });
@@ -68,7 +133,12 @@ export function AdminPanelView({
         onUnauthorized();
         return;
       }
-      const data = (await res.json()) as AdminOverviewResponse;
+      const data = await parseJsonSafe<AdminOverviewResponse>(res);
+      if (!data) {
+        setBackendAvailable(false);
+        return;
+      }
+      setBackendAvailable(true);
       if (!res.ok || data.status !== "success") {
         setOverviewError(data.message ?? "Unable to load admin overview.");
         return;
@@ -78,56 +148,146 @@ export function AdminPanelView({
       setMarkupInput(String(data.markupPercent ?? 0));
       setRateInput(String(data.inrPerUsdt ?? 100));
     } catch {
-      setOverviewError("Network error while loading admin overview.");
+      setBackendAvailable(false);
     } finally {
       setLoadingOverview(false);
     }
-  }, [authToken, onUnauthorized]);
+  }, [authToken, loadSupabaseWallets, onUnauthorized]);
 
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
 
-  const handleCreateCustomer = async (e: React.FormEvent) => {
+  const handleCopySql = async () => {
+    try {
+      await navigator.clipboard.writeText(WALLETS_SETUP_SQL);
+      setCopiedSql(true);
+      setTimeout(() => setCopiedSql(false), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const handleSaveWalletOrCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreatingCustomer(true);
     setActionNotice(null);
     setOverviewError(null);
+    setSbError(null);
+
+    const identifier = newUsername.trim();
+    const initialBal = Math.max(0, Math.round((Number(newBalanceUsdt) || 0) * 100) / 100);
 
     try {
-      const res = await fetch("/api/admin/customers", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          username: newUsername.trim(),
-          password: newPassword,
-          balance: Number(newBalanceUsdt) || 0,
-        }),
-      });
-      const data = (await res.json()) as {
-        status: string;
-        message?: string;
-        customer?: CustomerSummary;
-      };
-      if (!res.ok || data.status !== "success" || !data.customer) {
-        setOverviewError(data.message ?? "Could not create customer account.");
-        return;
+      // Save to persistent Supabase wallets table when ready
+      const client = await ensureSupabaseClient();
+      if (client && sbWalletsReady && identifier) {
+        const email = resolveLoginEmail(identifier);
+        const displayName = identifier.includes("@") ? identifier.split("@")[0] : identifier;
+
+        const existing = sbWallets.find((w) => w.email.toLowerCase() === email.toLowerCase());
+        const nextBalance = Math.round(((existing?.balance ?? 0) + initialBal) * 100) / 100;
+
+        const { error } = await client.from("wallets").upsert(
+          {
+            email,
+            username: existing?.username || displayName,
+            balance: nextBalance,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: "email" },
+        );
+
+        if (error) {
+          setSbError(error.message);
+          return;
+        }
+
+        setNewUsername("");
+        setNewPassword("");
+        setNewBalanceUsdt("10");
+        setActionNotice(
+          existing
+            ? `Added $${initialBal.toFixed(2)} USDT to "${email}" (new balance: $${nextBalance.toFixed(2)} USDT).`
+            : `Created wallet for "${email}" with $${nextBalance.toFixed(2)} USDT.`,
+        );
+        await loadSupabaseWallets();
       }
-      setNewUsername("");
-      setNewPassword("");
-      setNewBalanceUsdt("10");
-      setActionNotice(
-        `Created customer "${data.customer.username}" with $${data.customer.balance.toFixed(2)} USDT.`,
-      );
-      loadOverview();
+
+      // Also sync with Express backend if running and password was provided
+      if (backendAvailable && newPassword.length >= 6) {
+        const res = await fetch("/api/admin/customers", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            username: identifier.includes("@") ? identifier.split("@")[0] : identifier,
+            password: newPassword,
+            balance: initialBal,
+          }),
+        });
+        const data = await parseJsonSafe<{
+          status: string;
+          message?: string;
+          customer?: CustomerSummary;
+        }>(res);
+        if (data && data.status === "success" && data.customer && !sbWalletsReady) {
+          setNewUsername("");
+          setNewPassword("");
+          setNewBalanceUsdt("10");
+          setActionNotice(
+            `Created customer "${data.customer.username}" with $${data.customer.balance.toFixed(2)} USDT.`,
+          );
+          loadOverview();
+        }
+      }
     } catch {
-      setOverviewError("Network error while creating customer account.");
+      setOverviewError("Could not update customer wallet.");
     } finally {
       setCreatingCustomer(false);
     }
+  };
+
+  const handleAdjustSupabaseWallet = async (wallet: SupabaseWalletRow, delta: number) => {
+    if (!Number.isFinite(delta) || delta === 0) return;
+    setActionNotice(null);
+    setSbError(null);
+    const client = await ensureSupabaseClient();
+    if (!client) return;
+
+    const nextBalance = Math.max(0, Math.round((wallet.balance + delta) * 100) / 100);
+    const { error } = await client
+      .from("wallets")
+      .update({ balance: nextBalance, updated_at: new Date().toISOString() })
+      .eq("email", wallet.email);
+
+    if (error) {
+      setSbError(error.message);
+      return;
+    }
+
+    setCreditAmounts((prev) => ({ ...prev, [wallet.email]: "" }));
+    setActionNotice(
+      `Updated "${wallet.email}" wallet to $${nextBalance.toFixed(2)} USDT.`,
+    );
+    await loadSupabaseWallets();
+  };
+
+  const handleDeleteSupabaseWallet = async (email: string) => {
+    setActionNotice(null);
+    setSbError(null);
+    const client = await ensureSupabaseClient();
+    if (!client) return;
+
+    const { error } = await client.from("wallets").delete().eq("email", email);
+    if (error) {
+      setSbError(error.message);
+      return;
+    }
+    setActionNotice(`Removed wallet "${email}".`);
+    await loadSupabaseWallets();
   };
 
   const handleCreditCustomer = async (targetUsername: string, amount: number) => {
@@ -143,14 +303,14 @@ export function AdminPanelView({
         },
         body: JSON.stringify({ username: targetUsername, amount }),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonSafe<{
         status: string;
         username?: string;
         balance?: number;
         message?: string;
-      };
-      if (!res.ok || data.status !== "success") {
-        setOverviewError(data.message ?? "Could not update customer USDT balance.");
+      }>(res);
+      if (!res.ok || !data || data.status !== "success") {
+        setOverviewError(data?.message ?? "Could not update customer USDT balance.");
         return;
       }
       setCreditAmounts((prev) => ({ ...prev, [targetUsername]: "" }));
@@ -171,9 +331,9 @@ export function AdminPanelView({
         method: "DELETE",
         headers: { Authorization: `Bearer ${authToken}` },
       });
-      const data = (await res.json()) as { status: string; message?: string };
-      if (!res.ok || data.status !== "success") {
-        setOverviewError(data.message ?? "Could not delete customer account.");
+      const data = await parseJsonSafe<{ status: string; message?: string }>(res);
+      if (!res.ok || !data || data.status !== "success") {
+        setOverviewError(data?.message ?? "Could not delete customer account.");
         return;
       }
       setActionNotice(`Removed customer account "${targetUsername}".`);
@@ -197,17 +357,17 @@ export function AdminPanelView({
         },
         body: JSON.stringify({ rateMultiplier: Number(multiplierInput) }),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonSafe<{
         status: string;
         rateMultiplier?: number;
         message?: string;
-      };
-      if (data.status === "success") {
+      }>(res);
+      if (data?.status === "success") {
         setActionNotice(`Rate multiplier updated to ${data.rateMultiplier}x.`);
         onCatalogChanged();
         loadOverview();
       } else {
-        setOverviewError(data.message ?? "Could not update rate multiplier.");
+        setOverviewError(data?.message ?? "Could not update rate multiplier.");
       }
     } finally {
       setSavingMultiplier(false);
@@ -228,8 +388,8 @@ export function AdminPanelView({
         },
         body: JSON.stringify({ productId: item.pid, hidden: nextHidden }),
       });
-      const data = (await res.json()) as { status: string; message?: string };
-      if (data.status === "success") {
+      const data = await parseJsonSafe<{ status: string; message?: string }>(res);
+      if (data?.status === "success") {
         setActionNotice(
           nextHidden
             ? `Removed "${item.name}" (PID ${item.pid}) from storefront catalog.`
@@ -238,7 +398,7 @@ export function AdminPanelView({
         onCatalogChanged();
         loadOverview();
       } else {
-        setOverviewError(data.message ?? "Could not update product visibility.");
+        setOverviewError(data?.message ?? "Could not update product visibility.");
       }
     } finally {
       setTogglingProductId(null);
@@ -258,13 +418,13 @@ export function AdminPanelView({
         },
         body: JSON.stringify({ markupPercent: Number(markupInput) }),
       });
-      const data = (await res.json()) as { status: string; markupPercent?: number; message?: string };
-      if (data.status === "success") {
+      const data = await parseJsonSafe<{ status: string; markupPercent?: number; message?: string }>(res);
+      if (data?.status === "success") {
         setActionNotice(`Customer markup updated to ${data.markupPercent}%.`);
         onCatalogChanged();
         loadOverview();
       } else {
-        setOverviewError(data.message ?? "Could not update markup.");
+        setOverviewError(data?.message ?? "Could not update markup.");
       }
     } finally {
       setSavingMarkup(false);
@@ -284,13 +444,13 @@ export function AdminPanelView({
         },
         body: JSON.stringify({ inrPerUsdt: Number(rateInput) }),
       });
-      const data = (await res.json()) as { status: string; inrPerUsdt?: number; message?: string };
-      if (data.status === "success") {
+      const data = await parseJsonSafe<{ status: string; inrPerUsdt?: number; message?: string }>(res);
+      if (data?.status === "success") {
         setActionNotice(`Exchange rate updated to ₹${data.inrPerUsdt} INR = 1 USDT.`);
         onCatalogChanged();
         loadOverview();
       } else {
-        setOverviewError(data.message ?? "Could not update exchange rate.");
+        setOverviewError(data?.message ?? "Could not update exchange rate.");
       }
     } finally {
       setSavingRate(false);
@@ -311,8 +471,8 @@ export function AdminPanelView({
         },
         body: JSON.stringify({ enabled: nextEnabled }),
       });
-      const data = (await res.json()) as { status: string; storefrontEnabled?: boolean };
-      if (data.status === "success") {
+      const data = await parseJsonSafe<{ status: string; storefrontEnabled?: boolean }>(res);
+      if (data?.status === "success") {
         setActionNotice(
           data.storefrontEnabled ? "Storefront key generation enabled." : "Storefront key generation paused.",
         );
@@ -334,6 +494,8 @@ export function AdminPanelView({
     }
   };
 
+  const walletCount = sbWalletsReady ? sbWallets.length : (overview?.customers.length ?? 0);
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between gap-4">
@@ -342,7 +504,7 @@ export function AdminPanelView({
           <div>
             <h2 className="font-display text-xl font-bold text-white">Admin Panel</h2>
             <p className="text-xs text-slate-400">
-              Manage customer accounts, USDT wallets, 4x rates, and API catalog visibility
+              Manage customer USDT wallets, 4x rates, and API catalog visibility
             </p>
           </div>
         </div>
@@ -364,9 +526,54 @@ export function AdminPanelView({
         </div>
       )}
 
+      {sbError && (
+        <div className="bg-red-950/60 border border-red-500/40 rounded-xl p-3 text-xs text-red-200">
+          Supabase Wallets: {sbError}
+        </div>
+      )}
+
       {actionNotice && (
         <div className="bg-emerald-950/60 border border-emerald-500/40 rounded-xl p-3 text-xs text-emerald-200">
           {actionNotice}
+        </div>
+      )}
+
+      {/* One-time Supabase SQL setup card if public.wallets table doesn't exist yet */}
+      {sbNeedsSetup && (
+        <div className="bg-[#120824] border border-fuchsia-500/45 rounded-2xl p-5 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Database className="w-4 h-4 text-fuchsia-400 shrink-0" />
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  Enable Persistent Supabase Customer Wallets (One-Time Setup)
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Run this SQL once in Supabase Dashboard → SQL Editor so you can add USDT balance to any user from here.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopySql}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl cursor-pointer"
+              >
+                {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedSql ? "Copied SQL" : "Copy SQL"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={loadSupabaseWallets}
+                className="px-3 py-1.5 text-xs font-semibold text-slate-200 bg-[#170B2B] hover:bg-[#221140] border border-fuchsia-500/35 rounded-xl cursor-pointer"
+              >
+                Recheck
+              </button>
+            </div>
+          </div>
+          <pre className="bg-black/70 border border-fuchsia-500/20 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-x-auto">
+            {WALLETS_SETUP_SQL}
+          </pre>
         </div>
       )}
 
@@ -388,16 +595,16 @@ export function AdminPanelView({
         <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-xl p-4">
           <div className="text-xs text-slate-400">Reseller Account</div>
           <div className="mt-1 text-xs font-medium text-white truncate">
-            {overview?.resellerBalance?.email || overview?.resellerBalance?.user_id || "—"}
+            {overview?.resellerBalance?.email || overview?.resellerBalance?.user_id || "Supabase"}
           </div>
           <div className="text-[11px] text-slate-400 mt-1 tabular-nums">
             {overview?.productsCount ?? 0} panels active
           </div>
         </div>
         <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-xl p-4">
-          <div className="text-xs text-slate-400">Customer Accounts</div>
+          <div className="text-xs text-slate-400">Customer Wallets</div>
           <div className="mt-1 text-lg font-mono tabular-nums font-bold text-white">
-            {overview?.customers.length ?? 0}
+            {walletCount}
           </div>
         </div>
         <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-xl p-4">
@@ -408,57 +615,67 @@ export function AdminPanelView({
         </div>
       </div>
 
-      {/* Create Customer Account + Manage Customer USDT Wallets */}
+      {/* Add USDT Balance / Customer Wallet + Manage Customer Wallets */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <form
-          onSubmit={handleCreateCustomer}
+          onSubmit={handleSaveWalletOrCustomer}
           className="lg:col-span-5 bg-[#0E071B] border border-fuchsia-500/30 rounded-2xl p-5 space-y-3"
         >
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <UserPlus className="w-4 h-4 text-fuchsia-400" />
-            <span>Create Customer Account</span>
+            <span>{sbWalletsReady ? "Add / Top-Up Customer Wallet" : "Create Customer Account"}</span>
           </div>
           <p className="text-xs text-slate-400">
-            Customers cannot self-register. Issue credentials and initial USDT balance here.
+            {sbWalletsReady
+              ? "Create login credentials in Supabase Authentication > Users, then assign or top up their USDT balance here."
+              : "Customers cannot self-register. Issue credentials and initial USDT balance here."}
           </p>
 
           <div className="space-y-2.5">
             <div>
               <label htmlFor="admin-new-user" className="block text-[11px] font-medium text-slate-300 mb-1">
-                Username
+                {sbWalletsReady ? "Customer Email or Username" : "Username"}
               </label>
               <input
                 id="admin-new-user"
                 type="text"
                 required
                 minLength={3}
-                maxLength={32}
+                maxLength={80}
                 value={newUsername}
                 onChange={(e) => setNewUsername(e.target.value)}
-                placeholder="e.g. client_01"
+                placeholder={sbWalletsReady ? "e.g. salik@rezzex.top" : "e.g. client_01"}
                 className="w-full bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
               />
+              {sbWalletsReady && newUsername.trim().length > 0 && (
+                <p className="mt-1 text-[11px] font-mono text-fuchsia-300/90 break-all">
+                  Wallet email: {resolveLoginEmail(newUsername)}
+                  {!newUsername.includes("@") ? " (enter full email if using @rezzex.top or Gmail)" : ""}
+                </p>
+              )}
             </div>
 
-            <div>
-              <label htmlFor="admin-new-pass" className="block text-[11px] font-medium text-slate-300 mb-1">
-                Password
-              </label>
-              <input
-                id="admin-new-pass"
-                type="text"
-                required
-                minLength={6}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Minimum 6 characters"
-                className="w-full bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
-              />
-            </div>
+            {backendAvailable && !sbWalletsReady && (
+              <div>
+                <label htmlFor="admin-new-pass" className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Password
+                </label>
+                <input
+                  id="admin-new-pass"
+                  type="text"
+                  required={!sbWalletsReady}
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 6 characters"
+                  className="w-full bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
+                />
+              </div>
+            )}
 
             <div>
               <label htmlFor="admin-new-usdt" className="block text-[11px] font-medium text-slate-300 mb-1">
-                Initial Balance (USDT)
+                USDT Amount to Add
               </label>
               <input
                 id="admin-new-usdt"
@@ -478,7 +695,11 @@ export function AdminPanelView({
             disabled={creatingCustomer}
             className="w-full py-2.5 text-xs font-semibold text-white bg-gradient-to-r from-fuchsia-600 to-pink-500 hover:from-fuchsia-500 hover:to-pink-400 rounded-xl transition-opacity cursor-pointer disabled:opacity-50"
           >
-            {creatingCustomer ? "Creating Account..." : "Create Customer Account"}
+            {creatingCustomer
+              ? "Saving..."
+              : sbWalletsReady
+                ? "Save / Add USDT Balance"
+                : "Create Customer Account"}
           </button>
         </form>
 
@@ -486,13 +707,98 @@ export function AdminPanelView({
           <div className="flex items-center justify-between">
             <span className="text-sm font-semibold text-white">Customer Wallets (USDT)</span>
             <span className="text-xs font-mono tabular-nums text-slate-400">
-              {overview?.customers.length ?? 0} total
+              {walletCount} total
             </span>
           </div>
 
-          {!overview || overview.customers.length === 0 ? (
+          {sbWalletsReady ? (
+            sbWallets.length === 0 ? (
+              <div className="py-12 text-center text-xs text-slate-400 border border-dashed border-fuchsia-500/20 rounded-xl">
+                No customer wallets yet. Enter a customer email or username on the left to add USDT balance.
+              </div>
+            ) : (
+              <div className="divide-y divide-fuchsia-500/15 max-h-64 overflow-y-auto pr-1">
+                {sbWallets.map((w) => {
+                  const customVal = creditAmounts[w.email] ?? "";
+                  const parsedCustom = Number(customVal);
+                  return (
+                    <div
+                      key={w.email}
+                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white font-mono truncate">{w.email}</div>
+                        <div className="text-slate-400 font-mono tabular-nums mt-0.5">
+                          Balance:{" "}
+                          <span className="text-emerald-400 font-semibold">
+                            ${w.balance.toFixed(2)} USDT
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => handleAdjustSupabaseWallet(w, 5)}
+                          className="px-2 py-1 rounded-lg bg-[#221140] hover:bg-[#301959] text-emerald-300 font-mono tabular-nums cursor-pointer"
+                        >
+                          +$5
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAdjustSupabaseWallet(w, 25)}
+                          className="px-2 py-1 rounded-lg bg-[#221140] hover:bg-[#301959] text-emerald-300 font-mono tabular-nums cursor-pointer"
+                        >
+                          +$25
+                        </button>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="USDT"
+                          value={customVal}
+                          onChange={(e) =>
+                            setCreditAmounts((prev) => ({
+                              ...prev,
+                              [w.email]: e.target.value,
+                            }))
+                          }
+                          className="w-16 bg-[#170B2B] border border-fuchsia-500/35 rounded-lg px-2 py-1 font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
+                        />
+                        <button
+                          type="button"
+                          aria-label={`Add custom USDT to ${w.email}`}
+                          onClick={() => handleAdjustSupabaseWallet(w, Math.abs(parsedCustom))}
+                          className="p-1.5 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Deduct custom USDT from ${w.email}`}
+                          onClick={() => handleAdjustSupabaseWallet(w, -Math.abs(parsedCustom))}
+                          className="p-1.5 rounded-lg bg-[#221140] hover:bg-[#301959] text-amber-300 cursor-pointer"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete wallet ${w.email}`}
+                          onClick={() => handleDeleteSupabaseWallet(w.email)}
+                          className="p-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : !overview || overview.customers.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-400 border border-dashed border-fuchsia-500/20 rounded-xl">
-              No customer accounts created yet. Use the form on the left to issue credentials.
+              {sbNeedsSetup
+                ? "Run the SQL setup above in Supabase to manage persistent USDT wallets here."
+                : "No customer accounts created yet."}
             </div>
           ) : (
             <div className="divide-y divide-fuchsia-500/15 max-h-64 overflow-y-auto pr-1">
@@ -567,220 +873,224 @@ export function AdminPanelView({
         </div>
       </div>
 
-      {/* Rate Multiplier, Retail Markup, INR/USDT Rate & Storefront Toggle */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-        <form
-          onSubmit={handleSaveMultiplier}
-          className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 space-y-3"
-        >
-          <div className="text-sm font-semibold text-white">Rate Multiplier (x)</div>
-          <p className="text-xs text-slate-400">
-            Scales all upstream product rates (currently {overview?.rateMultiplier ?? 4}x).
-          </p>
-          <div className="flex items-center gap-2">
-            <input
-              type="number"
-              min={0.1}
-              max={100}
-              step="0.5"
-              value={multiplierInput}
-              onChange={(e) => setMultiplierInput(e.target.value)}
-              className="flex-1 min-w-0 bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-sm font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
-            />
-            <button
-              type="submit"
-              disabled={savingMultiplier}
-              className="px-3.5 py-2 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
+      {backendAvailable && (
+        <>
+          {/* Rate Multiplier, Retail Markup, INR/USDT Rate & Storefront Toggle */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            <form
+              onSubmit={handleSaveMultiplier}
+              className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 space-y-3"
             >
-              {savingMultiplier ? "Saving..." : "Apply"}
-            </button>
-          </div>
-        </form>
-
-        <form
-          onSubmit={handleSaveMarkup}
-          className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 space-y-3"
-        >
-          <div className="text-sm font-semibold text-white">Extra Markup (%)</div>
-          <p className="text-xs text-slate-400">
-            Additional percentage margin layered on top of rate multiplier.
-          </p>
-          <div className="flex items-center gap-2">
-            <input
-              type="number"
-              min={0}
-              max={500}
-              step="1"
-              value={markupInput}
-              onChange={(e) => setMarkupInput(e.target.value)}
-              className="flex-1 min-w-0 bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-sm font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
-            />
-            <button
-              type="submit"
-              disabled={savingMarkup}
-              className="px-3.5 py-2 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
-            >
-              {savingMarkup ? "Saving..." : "Apply"}
-            </button>
-          </div>
-        </form>
-
-        <form
-          onSubmit={handleSaveRate}
-          className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 space-y-3"
-        >
-          <div className="text-sm font-semibold text-white">INR per 1 USDT</div>
-          <p className="text-xs text-slate-400">
-            Conversion rate used to price upstream INR plans (default 100).
-          </p>
-          <div className="flex items-center gap-2">
-            <input
-              type="number"
-              min={1}
-              max={1000}
-              step="0.5"
-              value={rateInput}
-              onChange={(e) => setRateInput(e.target.value)}
-              className="flex-1 min-w-0 bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-sm font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
-            />
-            <button
-              type="submit"
-              disabled={savingRate}
-              className="px-3.5 py-2 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
-            >
-              {savingRate ? "Saving..." : "Save Rate"}
-            </button>
-          </div>
-        </form>
-
-        <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 flex flex-col justify-between gap-3">
-          <div className="space-y-1">
-            <div className="text-sm font-semibold text-white">Customer Key Generation</div>
-            <p className="text-xs text-slate-400">
-              Pause or resume customer key generation globally.
-            </p>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <span
-              className={`text-xs font-semibold ${
-                overview?.storefrontEnabled ? "text-emerald-400" : "text-amber-300"
-              }`}
-            >
-              {overview?.storefrontEnabled ? "Active" : "Paused"}
-            </span>
-            <button
-              type="button"
-              onClick={handleToggleStorefront}
-              disabled={togglingStore || !overview}
-              className="px-3.5 py-2 text-xs font-semibold text-white bg-[#170B2B] hover:bg-[#221140] border border-fuchsia-500/35 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
-            >
-              {overview?.storefrontEnabled ? "Pause Store" : "Enable Store"}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* API Product Visibility */}
-      <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-5 space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <div className="text-sm font-semibold text-white">API Product Visibility</div>
-            <p className="text-xs text-slate-400">
-              TEST products from the API are removed automatically. Hide or restore any panel below.
-            </p>
-          </div>
-          <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
-            {overview?.productsCount ?? 0} visible / {overview?.catalogProducts?.length ?? 0} total
-          </span>
-        </div>
-
-        {!overview || !overview.catalogProducts || overview.catalogProducts.length === 0 ? (
-          <p className="text-xs text-slate-400">No upstream catalog products loaded.</p>
-        ) : (
-          <div className="divide-y divide-fuchsia-500/15 max-h-60 overflow-y-auto pr-1">
-            {overview.catalogProducts.map((item) => (
-              <div
-                key={item.pid}
-                className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <div className="font-semibold text-white truncate">
-                    {item.name}{" "}
-                    <span className="text-slate-400 font-mono tabular-nums font-normal">
-                      (PID {item.pid} · {item.system})
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-                    Base: {item.base_usdt_range} USDT → Storefront ({overview.rateMultiplier}x):{" "}
-                    <span className="text-emerald-400">{item.customer_usdt_range} USDT</span>
-                    {item.hidden ? " · Removed from storefront" : ""}
-                  </div>
-                </div>
-
+              <div className="text-sm font-semibold text-white">Rate Multiplier (x)</div>
+              <p className="text-xs text-slate-400">
+                Scales all upstream product rates (currently {overview?.rateMultiplier ?? 4}x).
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0.1}
+                  max={100}
+                  step="0.5"
+                  value={multiplierInput}
+                  onChange={(e) => setMultiplierInput(e.target.value)}
+                  className="flex-1 min-w-0 bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-sm font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
+                />
                 <button
-                  type="button"
-                  disabled={togglingProductId === item.pid}
-                  onClick={() => handleToggleProductVisibility(item)}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 cursor-pointer ${
-                    item.hidden
-                      ? "bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/35"
-                      : "bg-red-950/60 hover:bg-red-900 text-red-200 border border-red-500/35"
-                  }`}
+                  type="submit"
+                  disabled={savingMultiplier}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  {togglingProductId === item.pid
-                    ? "Updating..."
-                    : item.hidden
-                      ? "Restore Product"
-                      : "Remove Product"}
+                  {savingMultiplier ? "Saving..." : "Apply"}
                 </button>
               </div>
-            ))}
-          </div>
-        )}
-      </div>
+            </form>
 
-      {/* Master Order Ledger */}
-      <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-5 space-y-3">
-        <div className="text-sm font-semibold text-white">All Issued Keys (Session)</div>
-        {!overview || overview.orders.length === 0 ? (
-          <p className="text-xs text-slate-400">No keys generated in this session yet.</p>
-        ) : (
-          <div className="divide-y divide-fuchsia-500/15">
-            {overview.orders.slice(0, 20).map((ord) => {
-              const val = ord.keys.length > 1 ? ord.keys.join(", ") : ord.key;
-              return (
-                <div
-                  key={ord.id}
-                  className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+            <form
+              onSubmit={handleSaveMarkup}
+              className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 space-y-3"
+            >
+              <div className="text-sm font-semibold text-white">Extra Markup (%)</div>
+              <p className="text-xs text-slate-400">
+                Additional percentage margin layered on top of rate multiplier.
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  step="1"
+                  value={markupInput}
+                  onChange={(e) => setMarkupInput(e.target.value)}
+                  className="flex-1 min-w-0 bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-sm font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
+                />
+                <button
+                  type="submit"
+                  disabled={savingMarkup}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <div>
-                    <div className="font-semibold text-white">
-                      #{ord.order_id} · {ord.owner_username} · {ord.product_name} ({ord.duration} ×{" "}
-                      {ord.quantity}) ·{" "}
-                      <span className="text-emerald-400 font-mono tabular-nums">
-                        ${ord.total_price.toFixed(2)} USDT
-                      </span>
-                    </div>
-                    <div className="font-mono text-emerald-300 mt-0.5 break-all">{val}</div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopyKey(ord.id, val)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#170B2B] hover:bg-[#221140] text-slate-200 rounded-lg self-start sm:self-center shrink-0 cursor-pointer"
-                  >
-                    {copiedOrderId === ord.id ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{copiedOrderId === ord.id ? "Copied" : "Copy"}</span>
-                  </button>
-                </div>
-              );
-            })}
+                  {savingMarkup ? "Saving..." : "Apply"}
+                </button>
+              </div>
+            </form>
+
+            <form
+              onSubmit={handleSaveRate}
+              className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 space-y-3"
+            >
+              <div className="text-sm font-semibold text-white">INR per 1 USDT</div>
+              <p className="text-xs text-slate-400">
+                Conversion rate used to price upstream INR plans (default 100).
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  step="0.5"
+                  value={rateInput}
+                  onChange={(e) => setRateInput(e.target.value)}
+                  className="flex-1 min-w-0 bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-sm font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
+                />
+                <button
+                  type="submit"
+                  disabled={savingRate}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {savingRate ? "Saving..." : "Save Rate"}
+                </button>
+              </div>
+            </form>
+
+            <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 flex flex-col justify-between gap-3">
+              <div className="space-y-1">
+                <div className="text-sm font-semibold text-white">Customer Key Generation</div>
+                <p className="text-xs text-slate-400">
+                  Pause or resume customer key generation globally.
+                </p>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span
+                  className={`text-xs font-semibold ${
+                    overview?.storefrontEnabled ? "text-emerald-400" : "text-amber-300"
+                  }`}
+                >
+                  {overview?.storefrontEnabled ? "Active" : "Paused"}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleToggleStorefront}
+                  disabled={togglingStore || !overview}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-[#170B2B] hover:bg-[#221140] border border-fuchsia-500/35 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {overview?.storefrontEnabled ? "Pause Store" : "Enable Store"}
+                </button>
+              </div>
+            </div>
           </div>
-        )}
-      </div>
+
+          {/* API Product Visibility */}
+          <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-semibold text-white">API Product Visibility</div>
+                <p className="text-xs text-slate-400">
+                  TEST products from the API are removed automatically. Hide or restore any panel below.
+                </p>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
+                {overview?.productsCount ?? 0} visible / {overview?.catalogProducts?.length ?? 0} total
+              </span>
+            </div>
+
+            {!overview || !overview.catalogProducts || overview.catalogProducts.length === 0 ? (
+              <p className="text-xs text-slate-400">No upstream catalog products loaded.</p>
+            ) : (
+              <div className="divide-y divide-fuchsia-500/15 max-h-60 overflow-y-auto pr-1">
+                {overview.catalogProducts.map((item) => (
+                  <div
+                    key={item.pid}
+                    className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white truncate">
+                        {item.name}{" "}
+                        <span className="text-slate-400 font-mono tabular-nums font-normal">
+                          (PID {item.pid} · {item.system})
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
+                        Base: {item.base_usdt_range} USDT → Storefront ({overview.rateMultiplier}x):{" "}
+                        <span className="text-emerald-400">{item.customer_usdt_range} USDT</span>
+                        {item.hidden ? " · Removed from storefront" : ""}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={togglingProductId === item.pid}
+                      onClick={() => handleToggleProductVisibility(item)}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 cursor-pointer ${
+                        item.hidden
+                          ? "bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/35"
+                          : "bg-red-950/60 hover:bg-red-900 text-red-200 border border-red-500/35"
+                      }`}
+                    >
+                      {togglingProductId === item.pid
+                        ? "Updating..."
+                        : item.hidden
+                          ? "Restore Product"
+                          : "Remove Product"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Master Order Ledger */}
+          <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-5 space-y-3">
+            <div className="text-sm font-semibold text-white">All Issued Keys (Session)</div>
+            {!overview || overview.orders.length === 0 ? (
+              <p className="text-xs text-slate-400">No keys generated in this session yet.</p>
+            ) : (
+              <div className="divide-y divide-fuchsia-500/15">
+                {overview.orders.slice(0, 20).map((ord) => {
+                  const val = ord.keys.length > 1 ? ord.keys.join(", ") : ord.key;
+                  return (
+                    <div
+                      key={ord.id}
+                      className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div>
+                        <div className="font-semibold text-white">
+                          #{ord.order_id} · {ord.owner_username} · {ord.product_name} ({ord.duration} ×{" "}
+                          {ord.quantity}) ·{" "}
+                          <span className="text-emerald-400 font-mono tabular-nums">
+                            ${ord.total_price.toFixed(2)} USDT
+                          </span>
+                        </div>
+                        <div className="font-mono text-emerald-300 mt-0.5 break-all">{val}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyKey(ord.id, val)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#170B2B] hover:bg-[#221140] text-slate-200 rounded-lg self-start sm:self-center shrink-0 cursor-pointer"
+                      >
+                        {copiedOrderId === ord.id ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedOrderId === ord.id ? "Copied" : "Copy"}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }
