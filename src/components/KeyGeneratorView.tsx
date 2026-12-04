@@ -13,6 +13,7 @@ import {
   Smartphone,
   Zap,
 } from "lucide-react";
+import { ensureSupabaseClient } from "../lib/supabase";
 import type {
   AuthUser,
   BuyResponse,
@@ -147,7 +148,16 @@ export function KeyGeneratorView({
       });
 
       if (res.status === 401) {
-        onUnauthorized();
+        const client = await ensureSupabaseClient();
+        if (client) {
+          const { error: sbErr } = await client.auth.getUser();
+          if (sbErr) {
+            onUnauthorized();
+            return;
+          }
+        }
+        const errBody = await res.json().catch(() => null) as { message?: string } | null;
+        setGenerateError(errBody?.message ?? "Backend could not verify this session.");
         return;
       }
 

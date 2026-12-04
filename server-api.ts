@@ -171,18 +171,34 @@ function extractBearerToken(req: Request): string {
   return authHeader.slice(7).trim();
 }
 
+function getSupabaseServerConfig(): { supabaseUrl: string; supabaseAnonKey: string } {
+  const supabaseUrl = (
+    process.env.VITE_SUPABASE_URL ??
+    process.env.SUPABASE_URL ??
+    process.env.NEXT_PUBLIC_SUPABASE_URL ??
+    ""
+  )
+    .trim()
+    .replace(/\/+$/, "");
+
+  const supabaseAnonKey = (
+    process.env.VITE_SUPABASE_ANON_KEY ??
+    process.env.SUPABASE_ANON_KEY ??
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ??
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ??
+    process.env.SUPABASE_PUBLISHABLE_KEY ??
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ??
+    ""
+  ).trim();
+
+  return { supabaseUrl, supabaseAnonKey };
+}
+
 async function fetchServerSupabaseWalletBalance(
   email: string,
   userToken: string,
 ): Promise<number | null> {
-  const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
-    .trim()
-    .replace(/\/+$/, "");
-  const supabaseAnonKey = (
-    process.env.VITE_SUPABASE_ANON_KEY ??
-    process.env.SUPABASE_ANON_KEY ??
-    ""
-  ).trim();
+  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
   const normalized = email.trim().toLowerCase();
   if (!supabaseUrl || !supabaseAnonKey || !normalized || !userToken) return null;
 
@@ -208,14 +224,7 @@ async function fetchServerSupabaseWalletBalance(
 }
 
 async function checkServerSupabaseDeductRpcAvailable(userToken: string): Promise<boolean> {
-  const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
-    .trim()
-    .replace(/\/+$/, "");
-  const supabaseAnonKey = (
-    process.env.VITE_SUPABASE_ANON_KEY ??
-    process.env.SUPABASE_ANON_KEY ??
-    ""
-  ).trim();
+  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
   if (!supabaseUrl || !supabaseAnonKey || !userToken) return false;
 
   try {
@@ -243,14 +252,7 @@ async function deductServerSupabaseWallet(
   amount: number,
   userToken: string,
 ): Promise<number | null> {
-  const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
-    .trim()
-    .replace(/\/+$/, "");
-  const supabaseAnonKey = (
-    process.env.VITE_SUPABASE_ANON_KEY ??
-    process.env.SUPABASE_ANON_KEY ??
-    ""
-  ).trim();
+  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
   if (!supabaseUrl || !supabaseAnonKey || !userToken) return null;
 
   try {
@@ -285,12 +287,7 @@ async function verifySupabaseJwt(token: string): Promise<{
   email?: string;
   token?: string;
 } | null> {
-  const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "").trim();
-  const supabaseAnonKey = (
-    process.env.VITE_SUPABASE_ANON_KEY ??
-    process.env.SUPABASE_ANON_KEY ??
-    ""
-  ).trim();
+  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
   if (!supabaseUrl || !supabaseAnonKey || !token) return null;
 
   try {
@@ -352,10 +349,14 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
   const token = extractBearerToken(req);
   const session = await resolveSession(token);
   if (!session) {
+    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
+    const missingEnv = !supabaseUrl || !supabaseAnonKey;
     res.status(401).json({
       status: "error",
-      code: "UNAUTHORIZED",
-      message: "Sign in with an admin-created account to continue.",
+      code: missingEnv ? "SUPABASE_ENV_MISSING" : "UNAUTHORIZED",
+      message: missingEnv
+        ? "Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are missing in backend settings."
+        : "Sign in with an admin-created account to continue.",
     });
     return;
   }
@@ -367,10 +368,14 @@ async function requireAdmin(req: AuthenticatedRequest, res: Response, next: Next
   const token = extractBearerToken(req);
   const session = await resolveSession(token);
   if (!session) {
+    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
+    const missingEnv = !supabaseUrl || !supabaseAnonKey;
     res.status(401).json({
       status: "error",
-      code: "UNAUTHORIZED",
-      message: "Admin authentication required.",
+      code: missingEnv ? "SUPABASE_ENV_MISSING" : "UNAUTHORIZED",
+      message: missingEnv
+        ? "Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are missing in backend settings."
+        : "Admin authentication required.",
     });
     return;
   }
@@ -578,14 +583,7 @@ export function createApiApp(): express.Express {
   });
 
   app.get("/api/auth/config", (_req: Request, res: Response) => {
-    const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
-      .trim()
-      .replace(/\/+$/, "");
-    const supabaseAnonKey = (
-      process.env.VITE_SUPABASE_ANON_KEY ??
-      process.env.SUPABASE_ANON_KEY ??
-      ""
-    ).trim();
+    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
     res.json({
       supabaseUrl,
       supabaseAnonKey,
@@ -594,14 +592,7 @@ export function createApiApp(): express.Express {
 
   // Safe fallback proxy for Supabase Auth & REST when client networks/ISPs block *.supabase.co
   app.all("/api/supabase-proxy/*", async (req: Request, res: Response) => {
-    const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
-      .trim()
-      .replace(/\/+$/, "");
-    const supabaseAnonKey = (
-      process.env.VITE_SUPABASE_ANON_KEY ??
-      process.env.SUPABASE_ANON_KEY ??
-      ""
-    ).trim();
+    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
 
     if (!supabaseUrl || !supabaseAnonKey) {
       res.status(503).json({ message: "Supabase configuration is missing on server." });

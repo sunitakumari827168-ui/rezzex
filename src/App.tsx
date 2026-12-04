@@ -145,10 +145,11 @@ export default function App() {
         ]);
 
         if (meRes.status === 401 || catRes.status === 401 || ordRes.status === 401) {
-          if (supabase) {
-            const { error: sbErr } = await supabase.auth.getUser();
+          const sbClient = supabase ?? (await ensureSupabaseClient());
+          if (sbClient) {
+            const { error: sbErr } = await sbClient.auth.getUser();
             if (sbErr) {
-              await supabase.auth.signOut();
+              await sbClient.auth.signOut();
               clearSession();
               return;
             }

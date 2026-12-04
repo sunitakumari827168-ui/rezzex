@@ -138,11 +138,22 @@ export function AdminPanelView({
       const res = await fetch("/api/admin/overview", {
         headers: { Authorization: `Bearer ${authToken}` },
       });
+      const data = await parseJsonSafe<AdminOverviewResponse>(res);
       if (res.status === 401 || res.status === 403) {
-        onUnauthorized();
+        const client = await ensureSupabaseClient();
+        if (client) {
+          const { error: sbErr } = await client.auth.getUser();
+          if (sbErr) {
+            onUnauthorized();
+            return;
+          }
+        }
+        setOverviewError(
+          data?.message ??
+            "Backend could not verify this admin session. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Vercel Environment Variables.",
+        );
         return;
       }
-      const data = await parseJsonSafe<AdminOverviewResponse>(res);
       if (!data) {
         setBackendAvailable(false);
         return;
