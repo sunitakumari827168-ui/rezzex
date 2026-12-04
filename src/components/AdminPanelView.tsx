@@ -108,7 +108,6 @@ export function AdminPanelView({
       return;
     }
 
-    setSbNeedsSetup(false);
     setSbWalletsReady(true);
     setSbWallets(
       (data ?? []).map((row) => ({
@@ -118,6 +117,16 @@ export function AdminPanelView({
         updated_at: String(row.updated_at ?? ""),
       })),
     );
+
+    const { error: rpcErr } = await client.rpc("deduct_my_wallet", { p_amount: 0 });
+    if (rpcErr && isMissingWalletsTableError(rpcErr)) {
+      setSbNeedsSetup(true);
+      setSbError(
+        "Wallet deduction SQL update required: Click 'Copy SQL' below, run it once in Supabase SQL Editor, then click Recheck so balances deduct automatically after key generation.",
+      );
+    } else {
+      setSbNeedsSetup(false);
+    }
   }, []);
 
   const loadOverview = useCallback(async () => {

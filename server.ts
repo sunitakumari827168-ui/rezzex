@@ -211,6 +211,38 @@ async function fetchServerSupabaseWalletBalance(
   }
 }
 
+async function checkServerSupabaseDeductRpcAvailable(userToken: string): Promise<boolean> {
+  const supabaseUrl = (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
+  const supabaseAnonKey = (
+    process.env.VITE_SUPABASE_ANON_KEY ??
+    process.env.SUPABASE_ANON_KEY ??
+    ""
+  ).trim();
+  if (!supabaseUrl || !supabaseAnonKey || !userToken) return false;
+
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/rpc/deduct_my_wallet`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${userToken}`,
+        apikey: supabaseAnonKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ p_amount: 0 }),
+    });
+    if (res.status === 404) return false;
+    const text = (await res.text()).toLowerCase();
+    if (text.includes("pgrst202") || text.includes("could not find the function") || text.includes("does not exist")) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function deductServerSupabaseWallet(
   amount: number,
   userToken: string,
@@ -236,7 +268,13 @@ async function deductServerSupabaseWallet(
       body: JSON.stringify({ p_amount: amount }),
     });
     if (!res.ok) return null;
-    const nextBal = Number(await res.json());
+    const raw = (await res.json()) as unknown;
+    const extracted = Array.isArray(raw)
+      ? (raw[0] as { deduct_my_wallet?: unknown } | undefined)?.deduct_my_wallet ?? raw[0]
+      : typeof raw === "object" && raw !== null
+        ? (raw as { deduct_my_wallet?: unknown }).deduct_my_wallet
+        : raw;
+    const nextBal = Number(extracted);
     return Number.isFinite(nextBal) && nextBal >= 0 ? roundUsdt(nextBal) : null;
   } catch {
     return null;
@@ -843,6 +881,16 @@ export function createApiApp(): express.Express {
     if (!isAdmin) {
       if (session.jti.startsWith("sb:") && session.email && session.token) {
         isSupabaseCustomer = true;
+        const rpcReady = await checkServerSupabaseDeductRpcAvailable(session.token);
+        if (!rpcReady) {
+          res.status(400).json({
+            status: "error",
+            code: "WALLET_DEDUCT_SQL_MISSING",
+            message:
+              "Wallet deduction SQL (deduct_my_wallet) is not installed in Supabase yet. Ask the admin to copy and run the SQL in Admin Panel > Supabase SQL Editor.",
+          });
+          return;
+        }
         supabaseBalance =
           (await fetchServerSupabaseWalletBalance(session.email, session.token)) ??
           session.balance ??
