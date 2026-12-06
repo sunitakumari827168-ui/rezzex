@@ -194,6 +194,85 @@ function getSupabaseServerConfig(): { supabaseUrl: string; supabaseAnonKey: stri
   return { supabaseUrl, supabaseAnonKey };
 }
 
+function getSupabaseServiceRoleKey(): string {
+  return (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    process.env.SUPABASE_SECRET_KEY ??
+    ""
+  ).trim();
+}
+
+function buildSupabaseServiceHeaders(
+  serviceKey: string,
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: serviceKey,
+    ...extra,
+  };
+  if (!serviceKey.startsWith("sb_secret_")) {
+    headers.Authorization = `Bearer ${serviceKey}`;
+  }
+  return headers;
+}
+
+function getSupabaseAuthDomain(): string {
+  return (process.env.VITE_SUPABASE_AUTH_DOMAIN ?? "rezzex.local").trim() || "rezzex.local";
+}
+
+function resolveServerLoginEmail(identifier: string): string {
+  const cleaned = identifier.trim();
+  if (!cleaned) return "";
+  if (cleaned.includes("@")) return cleaned.toLowerCase();
+  return `${cleaned.toLowerCase()}@${getSupabaseAuthDomain()}`;
+}
+
+function isProtectedAdminAccount(
+  email?: string | null,
+  appMeta?: Record<string, unknown>,
+  userMeta?: Record<string, unknown>,
+): boolean {
+  const lowerEmail = (email ?? "").trim().toLowerCase();
+  const local = lowerEmail.includes("@") ? lowerEmail.split("@")[0] : lowerEmail;
+  const metaUser = typeof userMeta?.username === "string" ? userMeta.username.trim().toLowerCase() : "";
+  return (
+    appMeta?.role === "admin" ||
+    userMeta?.role === "admin" ||
+    local === "atulay" ||
+    local === getAdminUsername().toLowerCase() ||
+    metaUser === "atulay" ||
+    metaUser === getAdminUsername().toLowerCase()
+  );
+}
+
+interface SupabaseAdminUserRecord {
+  id: string;
+  email: string;
+  username: string;
+  role: "admin" | "customer";
+  balance: number;
+  banned: boolean;
+  banned_until?: string | null;
+  created_at: string;
+  last_sign_in_at?: string | null;
+}
+
+interface RawSupabaseAdminUser {
+  id?: string;
+  email?: string;
+  created_at?: string;
+  last_sign_in_at?: string | null;
+  banned_until?: string | null;
+  app_metadata?: Record<string, unknown>;
+  user_metadata?: Record<string, unknown>;
+}
+
+function isUserCurrentlyBanned(bannedUntil?: string | null): boolean {
+  if (!bannedUntil) return false;
+  const ts = Date.parse(bannedUntil);
+  return Number.isFinite(ts) && ts > Date.now();
+}
+
 async function fetchServerSupabaseWalletBalance(
   email: string,
   userToken: string,
@@ -1025,9 +1104,13 @@ export function createApiApp(): express.Express {
       customer_usdt_range: formatPriceRangeUsdt(p, true),
     }));
 
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const supabaseAdminEnabled = Boolean(supabaseUrl && getSupabaseServiceRoleKey());
+
     res.json({
       status: "success",
       configured: Boolean(getMswApiKey()),
+      supabaseAdminEnabled,
       resellerBalance: balData,
       resellerBalanceUsdt:
         balData.status === "success" && typeof balData.balance === "number"
@@ -1042,6 +1125,408 @@ export function createApiApp(): express.Express {
       customers: customerList,
       orders: orderLedger,
     });
+  });
+
+  app.get("/api/admin/supabase-users", requireAdmin, async (_req: Request, res: Response) => {
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    if (!supabaseUrl || !serviceKey) {
+      res.json({ status: "success", configured: false, users: [] });
+      return;
+    }
+
+    try {
+      const [usersRes, walletsRes] = await Promise.all([
+        fetch(`${supabaseUrl}/auth/v1/admin/users?page=1&per_page=200`, {
+          headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+        }),
+        fetch(`${supabaseUrl}/rest/v1/wallets?select=email,username,balance,updated_at`, {
+          headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+        }),
+      ]);
+
+      if (!usersRes.ok) {
+        const errBody = (await usersRes.json().catch(() => null)) as { msg?: string; message?: string } | null;
+        res.status(502).json({
+          status: "error",
+          message: errBody?.message ?? errBody?.msg ?? "Could not fetch Supabase users.",
+        });
+        return;
+      }
+
+      const usersData = (await usersRes.json()) as { users?: RawSupabaseAdminUser[] };
+      const walletMap = new Map<string, number>();
+      if (walletsRes.ok) {
+        const rows = (await walletsRes.json().catch(() => [])) as Array<{
+          email?: string;
+          balance?: unknown;
+        }>;
+        if (Array.isArray(rows)) {
+          for (const r of rows) {
+            if (typeof r.email === "string") {
+              const bal = Number(r.balance);
+              walletMap.set(r.email.trim().toLowerCase(), Number.isFinite(bal) && bal >= 0 ? roundUsdt(bal) : 0);
+            }
+          }
+        }
+      }
+
+      const formatted: SupabaseAdminUserRecord[] = (usersData.users ?? [])
+        .filter((u): u is RawSupabaseAdminUser & { id: string; email: string } =>
+          Boolean(u.id && u.email),
+        )
+        .map((u) => {
+          const emailLower = u.email.trim().toLowerCase();
+          const metaUser =
+            typeof u.user_metadata?.username === "string" ? u.user_metadata.username.trim() : "";
+          const emailLocal = emailLower.split("@")[0] || "user";
+          const isAdm = isProtectedAdminAccount(emailLower, u.app_metadata, u.user_metadata);
+          const metaBal = Number(u.user_metadata?.balance);
+          const fallbackBal = Number.isFinite(metaBal) && metaBal >= 0 ? roundUsdt(metaBal) : 0;
+          return {
+            id: u.id,
+            email: emailLower,
+            username: metaUser || emailLocal,
+            role: (isAdm ? "admin" : "customer") as "admin" | "customer",
+            balance: walletMap.get(emailLower) ?? fallbackBal,
+            banned: isUserCurrentlyBanned(u.banned_until),
+            banned_until: u.banned_until ?? null,
+            created_at: u.created_at ?? new Date().toISOString(),
+            last_sign_in_at: u.last_sign_in_at ?? null,
+          };
+        })
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+
+      res.json({ status: "success", configured: true, users: formatted });
+    } catch {
+      res.status(502).json({
+        status: "error",
+        message: "Failed to communicate with Supabase Auth Admin API.",
+      });
+    }
+  });
+
+  app.post("/api/admin/supabase-users", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    if (!supabaseUrl || !serviceKey) {
+      res.status(503).json({
+        status: "error",
+        message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
+      });
+      return;
+    }
+
+    const identifier = typeof req.body?.identifier === "string" ? req.body.identifier.trim() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const initialBalance = Number(req.body?.balance ?? 0);
+
+    const email = resolveServerLoginEmail(identifier);
+    if (!email || email.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({
+        status: "error",
+        message: "Enter a valid customer email or username (min 3 characters).",
+      });
+      return;
+    }
+
+    const localPart = email.split("@")[0] ?? "";
+    if (localPart.length < 2 || isProtectedAdminAccount(email) || email === req.sessionUser?.email?.toLowerCase()) {
+      res.status(400).json({
+        status: "error",
+        message: "Cannot create or overwrite an administrator account here.",
+      });
+      return;
+    }
+
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({
+        status: "error",
+        message: "Password must be between 6 and 128 characters.",
+      });
+      return;
+    }
+
+    if (!Number.isFinite(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
+      res.status(400).json({
+        status: "error",
+        message: "Initial USDT balance must be between 0 and 100,000.",
+      });
+      return;
+    }
+
+    const displayName = identifier.includes("@") ? localPart : identifier;
+    const roundedBalance = roundUsdt(initialBalance);
+
+    try {
+      const createRes = await fetch(`${supabaseUrl}/auth/v1/admin/users`, {
+        method: "POST",
+        headers: buildSupabaseServiceHeaders(serviceKey, {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        }),
+        body: JSON.stringify({
+          email,
+          password,
+          email_confirm: true,
+          user_metadata: {
+            username: displayName,
+            role: "customer",
+            balance: roundedBalance,
+          },
+        }),
+      });
+
+      const createdData = (await createRes.json().catch(() => null)) as
+        | (RawSupabaseAdminUser & { msg?: string; message?: string; error_code?: string })
+        | null;
+
+      if (!createRes.ok || !createdData?.id) {
+        const rawMsg = createdData?.message ?? createdData?.msg ?? "Could not create Supabase user.";
+        const isDuplicate =
+          createRes.status === 422 ||
+          rawMsg.toLowerCase().includes("already") ||
+          createdData?.error_code === "email_exists";
+        res.status(isDuplicate ? 409 : 400).json({
+          status: "error",
+          message: isDuplicate
+            ? `A Supabase account for "${email}" already exists.`
+            : rawMsg,
+        });
+        return;
+      }
+
+      // Provision or top up matching row in public.wallets
+      let walletSynced = false;
+      try {
+        const existingWalletRes = await fetch(
+          `${supabaseUrl}/rest/v1/wallets?email=ilike.${encodeURIComponent(email)}&select=balance&limit=1`,
+          {
+            headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+          },
+        );
+        let nextWalletBalance = roundedBalance;
+        if (existingWalletRes.ok) {
+          const rows = (await existingWalletRes.json().catch(() => [])) as Array<{ balance?: unknown }>;
+          if (Array.isArray(rows) && rows.length > 0) {
+            const existingBal = Number(rows[0]?.balance);
+            if (Number.isFinite(existingBal) && existingBal >= 0) {
+              nextWalletBalance = roundUsdt(existingBal + roundedBalance);
+            }
+          }
+        }
+
+        const upsertRes = await fetch(`${supabaseUrl}/rest/v1/wallets?on_conflict=email`, {
+          method: "POST",
+          headers: buildSupabaseServiceHeaders(serviceKey, {
+            "Content-Type": "application/json",
+            Prefer: "resolution=merge-duplicates",
+          }),
+          body: JSON.stringify({
+            email,
+            username: displayName,
+            balance: nextWalletBalance,
+            updated_at: new Date().toISOString(),
+          }),
+        });
+        walletSynced = upsertRes.ok;
+      } catch {
+        walletSynced = false;
+      }
+
+      res.json({
+        status: "success",
+        walletSynced,
+        user: {
+          id: createdData.id,
+          email,
+          username: displayName,
+          role: "customer",
+          balance: roundedBalance,
+          banned: false,
+          created_at: createdData.created_at ?? new Date().toISOString(),
+        },
+      });
+    } catch {
+      res.status(502).json({
+        status: "error",
+        message: "Failed to communicate with Supabase Auth Admin API.",
+      });
+    }
+  });
+
+  app.post("/api/admin/supabase-users/:userId/password", requireAdmin, async (req: Request, res: Response) => {
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    if (!supabaseUrl || !serviceKey) {
+      res.status(503).json({
+        status: "error",
+        message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
+      });
+      return;
+    }
+
+    const userId = typeof req.params.userId === "string" ? req.params.userId.trim() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (!/^[0-9a-fA-F-]{36}$/.test(userId)) {
+      res.status(400).json({ status: "error", message: "Invalid user ID." });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({
+        status: "error",
+        message: "New password must be between 6 and 128 characters.",
+      });
+      return;
+    }
+
+    try {
+      const targetRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+        headers: buildSupabaseServiceHeaders(serviceKey),
+      });
+      if (!targetRes.ok) {
+        res.status(404).json({ status: "error", message: "Supabase user not found." });
+        return;
+      }
+      const target = (await targetRes.json()) as RawSupabaseAdminUser;
+      if (isProtectedAdminAccount(target.email, target.app_metadata, target.user_metadata)) {
+        res.status(403).json({ status: "error", message: "Cannot reset an administrator password here." });
+        return;
+      }
+
+      const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+        method: "PUT",
+        headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ password }),
+      });
+      if (!updateRes.ok) {
+        const errBody = (await updateRes.json().catch(() => null)) as { message?: string; msg?: string } | null;
+        res.status(400).json({
+          status: "error",
+          message: errBody?.message ?? errBody?.msg ?? "Could not update user password.",
+        });
+        return;
+      }
+
+      res.json({ status: "success" });
+    } catch {
+      res.status(502).json({ status: "error", message: "Failed to reach Supabase Auth Admin API." });
+    }
+  });
+
+  app.post("/api/admin/supabase-users/:userId/ban", requireAdmin, async (req: Request, res: Response) => {
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    if (!supabaseUrl || !serviceKey) {
+      res.status(503).json({
+        status: "error",
+        message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
+      });
+      return;
+    }
+
+    const userId = typeof req.params.userId === "string" ? req.params.userId.trim() : "";
+    const banned = Boolean(req.body?.banned);
+    if (!/^[0-9a-fA-F-]{36}$/.test(userId)) {
+      res.status(400).json({ status: "error", message: "Invalid user ID." });
+      return;
+    }
+
+    try {
+      const targetRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+        headers: buildSupabaseServiceHeaders(serviceKey),
+      });
+      if (!targetRes.ok) {
+        res.status(404).json({ status: "error", message: "Supabase user not found." });
+        return;
+      }
+      const target = (await targetRes.json()) as RawSupabaseAdminUser;
+      if (isProtectedAdminAccount(target.email, target.app_metadata, target.user_metadata)) {
+        res.status(403).json({ status: "error", message: "Cannot suspend an administrator account." });
+        return;
+      }
+
+      const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+        method: "PUT",
+        headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ ban_duration: banned ? "876000h" : "none" }),
+      });
+      if (!updateRes.ok) {
+        const errBody = (await updateRes.json().catch(() => null)) as { message?: string; msg?: string } | null;
+        res.status(400).json({
+          status: "error",
+          message: errBody?.message ?? errBody?.msg ?? "Could not update user suspension status.",
+        });
+        return;
+      }
+
+      res.json({ status: "success", banned });
+    } catch {
+      res.status(502).json({ status: "error", message: "Failed to reach Supabase Auth Admin API." });
+    }
+  });
+
+  app.delete("/api/admin/supabase-users/:userId", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    if (!supabaseUrl || !serviceKey) {
+      res.status(503).json({
+        status: "error",
+        message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
+      });
+      return;
+    }
+
+    const userId = typeof req.params.userId === "string" ? req.params.userId.trim() : "";
+    if (!/^[0-9a-fA-F-]{36}$/.test(userId)) {
+      res.status(400).json({ status: "error", message: "Invalid user ID." });
+      return;
+    }
+
+    try {
+      const targetRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+        headers: buildSupabaseServiceHeaders(serviceKey),
+      });
+      if (!targetRes.ok) {
+        res.status(404).json({ status: "error", message: "Supabase user not found." });
+        return;
+      }
+      const target = (await targetRes.json()) as RawSupabaseAdminUser;
+      if (
+        isProtectedAdminAccount(target.email, target.app_metadata, target.user_metadata) ||
+        (target.email && target.email.toLowerCase() === req.sessionUser?.email?.toLowerCase())
+      ) {
+        res.status(403).json({ status: "error", message: "Cannot delete an administrator account." });
+        return;
+      }
+
+      const delRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+        method: "DELETE",
+        headers: buildSupabaseServiceHeaders(serviceKey),
+      });
+      if (!delRes.ok) {
+        const errBody = (await delRes.json().catch(() => null)) as { message?: string; msg?: string } | null;
+        res.status(400).json({
+          status: "error",
+          message: errBody?.message ?? errBody?.msg ?? "Could not delete Supabase user.",
+        });
+        return;
+      }
+
+      if (target.email) {
+        await fetch(
+          `${supabaseUrl}/rest/v1/wallets?email=ilike.${encodeURIComponent(target.email.toLowerCase())}`,
+          {
+            method: "DELETE",
+            headers: buildSupabaseServiceHeaders(serviceKey),
+          },
+        ).catch(() => null);
+      }
+
+      res.json({ status: "success" });
+    } catch {
+      res.status(502).json({ status: "error", message: "Failed to reach Supabase Auth Admin API." });
+    }
   });
 
   app.post("/api/admin/customers", requireAdmin, (req: Request, res: Response) => {

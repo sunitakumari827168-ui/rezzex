@@ -1,5 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, Copy, Database, Minus, Plus, RefreshCw, Shield, Trash2, UserPlus } from "lucide-react";
+import {
+  Ban,
+  Check,
+  CheckCircle2,
+  Copy,
+  Database,
+  KeyRound,
+  Minus,
+  Plus,
+  RefreshCw,
+  Shield,
+  Trash2,
+  UserPlus,
+} from "lucide-react";
 import {
   ensureSupabaseClient,
   isMissingWalletsTableError,
@@ -20,10 +33,22 @@ interface AdminPanelViewProps {
   onCatalogChanged: () => void;
 }
 
+interface SupabaseAdminUser {
+  id: string;
+  email: string;
+  username: string;
+  role: "admin" | "customer";
+  balance: number;
+  banned: boolean;
+  created_at: string;
+  last_sign_in_at?: string | null;
+}
+
 interface AdminOverviewResponse {
   status: "success" | "error";
   message?: string;
   configured: boolean;
+  supabaseAdminEnabled?: boolean;
   resellerBalance: BalanceResponse;
   resellerBalanceUsdt: number;
   rateMultiplier: number;
@@ -56,19 +81,27 @@ export function AdminPanelView({
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
 
-  // Supabase persistent wallets state
+  // Supabase persistent wallets & direct auth users state
   const [sbWallets, setSbWallets] = useState<SupabaseWalletRow[]>([]);
+  const [sbUsers, setSbUsers] = useState<SupabaseAdminUser[]>([]);
+  const [sbAdminEnabled, setSbAdminEnabled] = useState<boolean>(false);
   const [sbWalletsReady, setSbWalletsReady] = useState<boolean>(false);
   const [sbNeedsSetup, setSbNeedsSetup] = useState<boolean>(false);
   const [sbError, setSbError] = useState<string | null>(null);
   const [copiedSql, setCopiedSql] = useState<boolean>(false);
 
-  // Add / top-up wallet form
+  // Add / create customer & top-up wallet form
   const [newUsername, setNewUsername] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [newBalanceUsdt, setNewBalanceUsdt] = useState("10");
   const [creatingCustomer, setCreatingCustomer] = useState(false);
   const [creditAmounts, setCreditAmounts] = useState<Record<string, string>>({});
+
+  // Inline user management controls (password reset & delete confirmation)
+  const [resettingUserId, setResettingUserId] = useState<string | null>(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState("");
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
 
   // Pricing & storefront controls
   const [multiplierInput, setMultiplierInput] = useState("4");
@@ -129,11 +162,31 @@ export function AdminPanelView({
     }
   }, []);
 
+  const loadSupabaseUsers = useCallback(async () => {
+    try {
+      const res = await fetch("/api/admin/supabase-users", {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) return;
+      const data = await parseJsonSafe<{
+        status: string;
+        configured?: boolean;
+        users?: SupabaseAdminUser[];
+      }>(res);
+      if (data && data.status === "success") {
+        setSbAdminEnabled(Boolean(data.configured));
+        setSbUsers(Array.isArray(data.users) ? data.users : []);
+      }
+    } catch {
+      // Non-fatal fallback to wallets table only
+    }
+  }, [authToken]);
+
   const loadOverview = useCallback(async () => {
     setLoadingOverview(true);
     setOverviewError(null);
     try {
-      await loadSupabaseWallets();
+      await Promise.all([loadSupabaseWallets(), loadSupabaseUsers()]);
 
       const res = await fetch("/api/admin/overview", {
         headers: { Authorization: `Bearer ${authToken}` },
@@ -164,6 +217,9 @@ export function AdminPanelView({
         return;
       }
       setOverview(data);
+      if (typeof data.supabaseAdminEnabled === "boolean") {
+        setSbAdminEnabled(data.supabaseAdminEnabled);
+      }
       setMultiplierInput(String(data.rateMultiplier ?? 4));
       setMarkupInput(String(data.markupPercent ?? 0));
       setRateInput(String(data.inrPerUsdt ?? 100));
@@ -172,7 +228,7 @@ export function AdminPanelView({
     } finally {
       setLoadingOverview(false);
     }
-  }, [authToken, loadSupabaseWallets, onUnauthorized]);
+  }, [authToken, loadSupabaseUsers, loadSupabaseWallets, onUnauthorized]);
 
   useEffect(() => {
     loadOverview();
@@ -197,21 +253,63 @@ export function AdminPanelView({
 
     const identifier = newUsername.trim();
     const initialBal = Math.max(0, Math.round((Number(newBalanceUsdt) || 0) * 100) / 100);
+    const resolvedEmail = resolveLoginEmail(identifier);
+    const existingAuthUser = sbUsers.find((u) => u.email.toLowerCase() === resolvedEmail.toLowerCase());
+    const existingWallet = sbWallets.find((w) => w.email.toLowerCase() === resolvedEmail.toLowerCase());
 
     try {
-      // Save to persistent Supabase wallets table when ready
+      // 1. Direct Supabase Auth user + wallet creation when SUPABASE_SERVICE_ROLE_KEY is active and user doesn't exist yet
+      if (sbAdminEnabled && !existingAuthUser && newPassword.trim().length > 0) {
+        const res = await fetch("/api/admin/supabase-users", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            identifier,
+            password: newPassword,
+            balance: initialBal,
+          }),
+        });
+        const data = await parseJsonSafe<{
+          status: string;
+          message?: string;
+          walletSynced?: boolean;
+          user?: SupabaseAdminUser;
+        }>(res);
+
+        if (!res.ok || !data || data.status !== "success") {
+          setSbError(data?.message ?? "Could not create Supabase customer account.");
+          return;
+        }
+
+        setNewUsername("");
+        setNewPassword("");
+        setNewBalanceUsdt("10");
+        setActionNotice(
+          `Created login "${data.user?.email ?? resolvedEmail}" with $${initialBal.toFixed(2)} USDT${
+            data.walletSynced === false ? " (run wallet SQL setup to enable balance sync)." : "."
+          }`,
+        );
+        await Promise.all([loadSupabaseUsers(), loadSupabaseWallets()]);
+        return;
+      }
+
+      // 2. Top up / create persistent wallet row for existing customer
       const client = await ensureSupabaseClient();
       if (client && sbWalletsReady && identifier) {
-        const email = resolveLoginEmail(identifier);
-        const displayName = identifier.includes("@") ? identifier.split("@")[0] : identifier;
-
-        const existing = sbWallets.find((w) => w.email.toLowerCase() === email.toLowerCase());
-        const nextBalance = Math.round(((existing?.balance ?? 0) + initialBal) * 100) / 100;
+        const displayName =
+          existingAuthUser?.username ||
+          existingWallet?.username ||
+          (identifier.includes("@") ? identifier.split("@")[0] : identifier);
+        const currentBal = existingWallet?.balance ?? existingAuthUser?.balance ?? 0;
+        const nextBalance = Math.round((currentBal + initialBal) * 100) / 100;
 
         const { error } = await client.from("wallets").upsert(
           {
-            email,
-            username: existing?.username || displayName,
+            email: resolvedEmail,
+            username: displayName,
             balance: nextBalance,
             updated_at: new Date().toISOString(),
           },
@@ -227,14 +325,15 @@ export function AdminPanelView({
         setNewPassword("");
         setNewBalanceUsdt("10");
         setActionNotice(
-          existing
-            ? `Added $${initialBal.toFixed(2)} USDT to "${email}" (new balance: $${nextBalance.toFixed(2)} USDT).`
-            : `Created wallet for "${email}" with $${nextBalance.toFixed(2)} USDT.`,
+          existingWallet || existingAuthUser
+            ? `Added $${initialBal.toFixed(2)} USDT to "${resolvedEmail}" (new balance: $${nextBalance.toFixed(2)} USDT).`
+            : `Created wallet for "${resolvedEmail}" with $${nextBalance.toFixed(2)} USDT.`,
         );
-        await loadSupabaseWallets();
+        await Promise.all([loadSupabaseWallets(), loadSupabaseUsers()]);
+        return;
       }
 
-      // Also sync with Express backend if running and password was provided
+      // 3. Fallback: in-memory Express customer when Supabase wallets aren't initialized
       if (backendAvailable && newPassword.length >= 6) {
         const res = await fetch("/api/admin/customers", {
           method: "POST",
@@ -253,7 +352,7 @@ export function AdminPanelView({
           message?: string;
           customer?: CustomerSummary;
         }>(res);
-        if (data && data.status === "success" && data.customer && !sbWalletsReady) {
+        if (data && data.status === "success" && data.customer) {
           setNewUsername("");
           setNewPassword("");
           setNewBalanceUsdt("10");
@@ -261,16 +360,28 @@ export function AdminPanelView({
             `Created customer "${data.customer.username}" with $${data.customer.balance.toFixed(2)} USDT.`,
           );
           loadOverview();
+        } else if (data?.message) {
+          setOverviewError(data.message);
         }
+        return;
+      }
+
+      if (sbNeedsSetup) {
+        setSbError("Run the one-time Supabase SQL setup above before topping up customer wallets.");
+      } else {
+        setSbError("Enter a password (minimum 6 characters) to create a new customer account.");
       }
     } catch {
-      setOverviewError("Could not update customer wallet.");
+      setOverviewError("Could not update customer account or wallet.");
     } finally {
       setCreatingCustomer(false);
     }
   };
 
-  const handleAdjustSupabaseWallet = async (wallet: SupabaseWalletRow, delta: number) => {
+  const handleAdjustSupabaseWallet = async (
+    wallet: { email: string; username: string; balance: number },
+    delta: number,
+  ) => {
     if (!Number.isFinite(delta) || delta === 0) return;
     setActionNotice(null);
     setSbError(null);
@@ -278,10 +389,15 @@ export function AdminPanelView({
     if (!client) return;
 
     const nextBalance = Math.max(0, Math.round((wallet.balance + delta) * 100) / 100);
-    const { error } = await client
-      .from("wallets")
-      .update({ balance: nextBalance, updated_at: new Date().toISOString() })
-      .eq("email", wallet.email);
+    const { error } = await client.from("wallets").upsert(
+      {
+        email: wallet.email,
+        username: wallet.username,
+        balance: nextBalance,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "email" },
+    );
 
     if (error) {
       setSbError(error.message);
@@ -292,7 +408,7 @@ export function AdminPanelView({
     setActionNotice(
       `Updated "${wallet.email}" wallet to $${nextBalance.toFixed(2)} USDT.`,
     );
-    await loadSupabaseWallets();
+    await Promise.all([loadSupabaseWallets(), loadSupabaseUsers()]);
   };
 
   const handleDeleteSupabaseWallet = async (email: string) => {
@@ -307,7 +423,94 @@ export function AdminPanelView({
       return;
     }
     setActionNotice(`Removed wallet "${email}".`);
-    await loadSupabaseWallets();
+    await Promise.all([loadSupabaseWallets(), loadSupabaseUsers()]);
+  };
+
+  const handleResetUserPassword = async (userId: string, email: string) => {
+    if (resetPasswordValue.length < 6) {
+      setSbError("New password must be at least 6 characters.");
+      return;
+    }
+    setBusyUserId(userId);
+    setSbError(null);
+    setActionNotice(null);
+    try {
+      const res = await fetch(`/api/admin/supabase-users/${encodeURIComponent(userId)}/password`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ password: resetPasswordValue }),
+      });
+      const data = await parseJsonSafe<{ status: string; message?: string }>(res);
+      if (!res.ok || !data || data.status !== "success") {
+        setSbError(data?.message ?? "Could not reset customer password.");
+        return;
+      }
+      setResettingUserId(null);
+      setResetPasswordValue("");
+      setActionNotice(`Password updated for "${email}".`);
+    } catch {
+      setSbError("Network error while resetting password.");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleToggleUserBan = async (userId: string, email: string, currentlyBanned: boolean) => {
+    setBusyUserId(userId);
+    setSbError(null);
+    setActionNotice(null);
+    try {
+      const res = await fetch(`/api/admin/supabase-users/${encodeURIComponent(userId)}/ban`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ banned: !currentlyBanned }),
+      });
+      const data = await parseJsonSafe<{ status: string; message?: string; banned?: boolean }>(res);
+      if (!res.ok || !data || data.status !== "success") {
+        setSbError(data?.message ?? "Could not update account status.");
+        return;
+      }
+      setActionNotice(
+        data.banned
+          ? `Suspended login access for "${email}".`
+          : `Restored login access for "${email}".`,
+      );
+      await loadSupabaseUsers();
+    } catch {
+      setSbError("Network error while updating account status.");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleDeleteSupabaseUser = async (userId: string, email: string) => {
+    setBusyUserId(userId);
+    setSbError(null);
+    setActionNotice(null);
+    try {
+      const res = await fetch(`/api/admin/supabase-users/${encodeURIComponent(userId)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await parseJsonSafe<{ status: string; message?: string }>(res);
+      if (!res.ok || !data || data.status !== "success") {
+        setSbError(data?.message ?? "Could not delete customer account.");
+        return;
+      }
+      setConfirmDeleteUserId(null);
+      setActionNotice(`Deleted login and wallet for "${email}".`);
+      await Promise.all([loadSupabaseUsers(), loadSupabaseWallets()]);
+    } catch {
+      setSbError("Network error while deleting customer account.");
+    } finally {
+      setBusyUserId(null);
+    }
   };
 
   const handleCreditCustomer = async (targetUsername: string, amount: number) => {
@@ -514,7 +717,58 @@ export function AdminPanelView({
     }
   };
 
-  const walletCount = sbWalletsReady ? sbWallets.length : (overview?.customers.length ?? 0);
+  const mergedCustomers = (() => {
+    const map = new Map<
+      string,
+      {
+        email: string;
+        username: string;
+        balance: number;
+        userId?: string;
+        banned?: boolean;
+      }
+    >();
+
+    for (const u of sbUsers) {
+      if (u.role === "admin") continue;
+      map.set(u.email.toLowerCase(), {
+        email: u.email,
+        username: u.username,
+        balance: u.balance,
+        userId: u.id,
+        banned: u.banned,
+      });
+    }
+
+    for (const w of sbWallets) {
+      const lower = w.email.toLowerCase();
+      if (lower.startsWith("atulay@")) continue;
+      const existing = map.get(lower);
+      if (existing) {
+        existing.balance = w.balance;
+      } else {
+        map.set(lower, {
+          email: w.email,
+          username: w.username,
+          balance: w.balance,
+        });
+      }
+    }
+
+    return Array.from(map.values());
+  })();
+
+  const typedEmail = newUsername.trim() ? resolveLoginEmail(newUsername) : "";
+  const typedMatchesExisting = Boolean(
+    typedEmail && mergedCustomers.some((c) => c.email.toLowerCase() === typedEmail.toLowerCase()),
+  );
+  const showPasswordInput =
+    (sbAdminEnabled && !typedMatchesExisting) || (backendAvailable && !sbWalletsReady && !sbAdminEnabled);
+  const requirePasswordInput =
+    (sbAdminEnabled && !typedMatchesExisting) || (backendAvailable && !sbWalletsReady && !sbAdminEnabled);
+
+  const walletCount =
+    sbWalletsReady || sbAdminEnabled ? mergedCustomers.length : (overview?.customers.length ?? 0);
 
   return (
     <div className="space-y-6">
@@ -524,7 +778,7 @@ export function AdminPanelView({
           <div>
             <h2 className="font-display text-xl font-bold text-white">Admin Panel</h2>
             <p className="text-xs text-slate-400">
-              Manage customer USDT wallets, 4x rates, and API catalog visibility
+              Manage customer accounts, USDT wallets, 4x rates, and API catalog visibility
             </p>
           </div>
         </div>
@@ -635,7 +889,7 @@ export function AdminPanelView({
         </div>
       </div>
 
-      {/* Add USDT Balance / Customer Wallet + Manage Customer Wallets */}
+      {/* Create Customer Account / Add USDT Balance + Manage Customer Accounts & Wallets */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <form
           onSubmit={handleSaveWalletOrCustomer}
@@ -643,18 +897,28 @@ export function AdminPanelView({
         >
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <UserPlus className="w-4 h-4 text-fuchsia-400" />
-            <span>{sbWalletsReady ? "Add / Top-Up Customer Wallet" : "Create Customer Account"}</span>
+            <span>
+              {sbAdminEnabled
+                ? typedMatchesExisting
+                  ? "Top-Up Customer Wallet"
+                  : "Create Customer Account"
+                : sbWalletsReady
+                  ? "Add / Top-Up Customer Wallet"
+                  : "Create Customer Account"}
+            </span>
           </div>
           <p className="text-xs text-slate-400">
-            {sbWalletsReady
-              ? "Create login credentials in Supabase Authentication > Users, then assign or top up their USDT balance here."
-              : "Customers cannot self-register. Issue credentials and initial USDT balance here."}
+            {sbAdminEnabled
+              ? "Issue new customer logins and initial USDT balances directly, or enter an existing email to top up their wallet."
+              : sbWalletsReady
+                ? "Assign or top up USDT balances for existing Supabase users, or add SUPABASE_SERVICE_ROLE_KEY in Vercel to create logins directly here."
+                : "Customers cannot self-register. Issue credentials and initial USDT balance here."}
           </p>
 
           <div className="space-y-2.5">
             <div>
               <label htmlFor="admin-new-user" className="block text-[11px] font-medium text-slate-300 mb-1">
-                {sbWalletsReady ? "Customer Email or Username" : "Username"}
+                {sbWalletsReady || sbAdminEnabled ? "Customer Email or Username" : "Username"}
               </label>
               <input
                 id="admin-new-user"
@@ -664,18 +928,19 @@ export function AdminPanelView({
                 maxLength={80}
                 value={newUsername}
                 onChange={(e) => setNewUsername(e.target.value)}
-                placeholder={sbWalletsReady ? "e.g. salik@rezzex.top" : "e.g. client_01"}
+                placeholder={sbWalletsReady || sbAdminEnabled ? "e.g. salik or salik@rezzex.top" : "e.g. client_01"}
                 className="w-full bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
               />
-              {sbWalletsReady && newUsername.trim().length > 0 && (
+              {(sbWalletsReady || sbAdminEnabled) && newUsername.trim().length > 0 && (
                 <p className="mt-1 text-[11px] font-mono text-fuchsia-300/90 break-all">
-                  Wallet email: {resolveLoginEmail(newUsername)}
-                  {!newUsername.includes("@") ? " (enter full email if using @rezzex.top or Gmail)" : ""}
+                  {typedMatchesExisting
+                    ? `Existing account (${typedEmail}) — will add USDT to wallet.`
+                    : `Login email: ${typedEmail}`}
                 </p>
               )}
             </div>
 
-            {backendAvailable && !sbWalletsReady && (
+            {showPasswordInput && (
               <div>
                 <label htmlFor="admin-new-pass" className="block text-[11px] font-medium text-slate-300 mb-1">
                   Password
@@ -683,7 +948,7 @@ export function AdminPanelView({
                 <input
                   id="admin-new-pass"
                   type="text"
-                  required={!sbWalletsReady}
+                  required={requirePasswordInput}
                   minLength={6}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
@@ -717,98 +982,229 @@ export function AdminPanelView({
           >
             {creatingCustomer
               ? "Saving..."
-              : sbWalletsReady
-                ? "Save / Add USDT Balance"
-                : "Create Customer Account"}
+              : sbAdminEnabled
+                ? typedMatchesExisting
+                  ? "Add USDT Balance"
+                  : "Create Account & Wallet"
+                : sbWalletsReady
+                  ? "Save / Add USDT Balance"
+                  : "Create Customer Account"}
           </button>
         </form>
 
         <div className="lg:col-span-7 bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-5 space-y-3">
           <div className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-white">Customer Wallets (USDT)</span>
+            <span className="text-sm font-semibold text-white">Customer Accounts & Wallets (USDT)</span>
             <span className="text-xs font-mono tabular-nums text-slate-400">
               {walletCount} total
             </span>
           </div>
 
-          {sbWalletsReady ? (
-            sbWallets.length === 0 ? (
+          {sbWalletsReady || sbAdminEnabled ? (
+            mergedCustomers.length === 0 ? (
               <div className="py-12 text-center text-xs text-slate-400 border border-dashed border-fuchsia-500/20 rounded-xl">
-                No customer wallets yet. Enter a customer email or username on the left to add USDT balance.
+                No customer accounts yet. Create one on the left to issue login credentials and USDT balance.
               </div>
             ) : (
-              <div className="divide-y divide-fuchsia-500/15 max-h-64 overflow-y-auto pr-1">
-                {sbWallets.map((w) => {
+              <div className="divide-y divide-fuchsia-500/15 max-h-80 overflow-y-auto pr-1">
+                {mergedCustomers.map((w) => {
                   const customVal = creditAmounts[w.email] ?? "";
                   const parsedCustom = Number(customVal);
+                  const isResetting = Boolean(w.userId && resettingUserId === w.userId);
+                  const isConfirmingDelete = Boolean(w.userId && confirmDeleteUserId === w.userId);
+                  const isRowBusy = Boolean(w.userId && busyUserId === w.userId);
+
                   return (
-                    <div
-                      key={w.email}
-                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-semibold text-white font-mono truncate">{w.email}</div>
-                        <div className="text-slate-400 font-mono tabular-nums mt-0.5">
-                          Balance:{" "}
-                          <span className="text-emerald-400 font-semibold">
-                            ${w.balance.toFixed(2)} USDT
-                          </span>
+                    <div key={w.email} className="py-3 space-y-2 text-xs">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-semibold text-white font-mono truncate">{w.email}</span>
+                            {w.userId && (
+                              <span
+                                className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded-md border ${
+                                  w.banned
+                                    ? "bg-red-950/60 border-red-500/40 text-red-300"
+                                    : "bg-emerald-950/60 border-emerald-500/35 text-emerald-300"
+                                }`}
+                              >
+                                {w.banned ? "Suspended" : "Active"}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-slate-400 font-mono tabular-nums mt-0.5">
+                            Balance:{" "}
+                            <span className="text-emerald-400 font-semibold">
+                              ${w.balance.toFixed(2)} USDT
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {sbWalletsReady && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustSupabaseWallet(w, 5)}
+                                className="px-2 py-1 rounded-lg bg-[#221140] hover:bg-[#301959] text-emerald-300 font-mono tabular-nums cursor-pointer"
+                              >
+                                +$5
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustSupabaseWallet(w, 25)}
+                                className="px-2 py-1 rounded-lg bg-[#221140] hover:bg-[#301959] text-emerald-300 font-mono tabular-nums cursor-pointer"
+                              >
+                                +$25
+                              </button>
+                              <input
+                                type="number"
+                                step="0.01"
+                                placeholder="USDT"
+                                value={customVal}
+                                onChange={(e) =>
+                                  setCreditAmounts((prev) => ({
+                                    ...prev,
+                                    [w.email]: e.target.value,
+                                  }))
+                                }
+                                className="w-16 bg-[#170B2B] border border-fuchsia-500/35 rounded-lg px-2 py-1 font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
+                              />
+                              <button
+                                type="button"
+                                aria-label={`Add custom USDT to ${w.email}`}
+                                onClick={() => handleAdjustSupabaseWallet(w, Math.abs(parsedCustom))}
+                                className="p-1.5 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Deduct custom USDT from ${w.email}`}
+                                onClick={() => handleAdjustSupabaseWallet(w, -Math.abs(parsedCustom))}
+                                className="p-1.5 rounded-lg bg-[#221140] hover:bg-[#301959] text-amber-300 cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
+
+                          {sbAdminEnabled && w.userId ? (
+                            <>
+                              <button
+                                type="button"
+                                title="Reset customer password"
+                                aria-label={`Reset password for ${w.email}`}
+                                disabled={isRowBusy}
+                                onClick={() => {
+                                  setConfirmDeleteUserId(null);
+                                  setResetPasswordValue("");
+                                  setResettingUserId(isResetting ? null : w.userId!);
+                                }}
+                                className="p-1.5 rounded-lg bg-[#221140] hover:bg-[#301959] text-fuchsia-300 cursor-pointer disabled:opacity-50"
+                              >
+                                <KeyRound className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                title={w.banned ? "Restore login access" : "Suspend login access"}
+                                aria-label={`${w.banned ? "Unsuspend" : "Suspend"} ${w.email}`}
+                                disabled={isRowBusy}
+                                onClick={() => handleToggleUserBan(w.userId!, w.email, Boolean(w.banned))}
+                                className={`p-1.5 rounded-lg cursor-pointer disabled:opacity-50 ${
+                                  w.banned
+                                    ? "bg-emerald-950/60 hover:bg-emerald-900 text-emerald-300"
+                                    : "bg-amber-950/60 hover:bg-amber-900 text-amber-300"
+                                }`}
+                              >
+                                {w.banned ? (
+                                  <CheckCircle2 className="w-3 h-3" />
+                                ) : (
+                                  <Ban className="w-3 h-3" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                title="Delete customer account & wallet"
+                                aria-label={`Delete customer ${w.email}`}
+                                disabled={isRowBusy}
+                                onClick={() => {
+                                  setResettingUserId(null);
+                                  setConfirmDeleteUserId(isConfirmingDelete ? null : w.userId!);
+                                }}
+                                className="p-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 cursor-pointer disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              aria-label={`Delete wallet ${w.email}`}
+                              onClick={() => handleDeleteSupabaseWallet(w.email)}
+                              className="p-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <button
-                          type="button"
-                          onClick={() => handleAdjustSupabaseWallet(w, 5)}
-                          className="px-2 py-1 rounded-lg bg-[#221140] hover:bg-[#301959] text-emerald-300 font-mono tabular-nums cursor-pointer"
-                        >
-                          +$5
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleAdjustSupabaseWallet(w, 25)}
-                          className="px-2 py-1 rounded-lg bg-[#221140] hover:bg-[#301959] text-emerald-300 font-mono tabular-nums cursor-pointer"
-                        >
-                          +$25
-                        </button>
-                        <input
-                          type="number"
-                          step="0.01"
-                          placeholder="USDT"
-                          value={customVal}
-                          onChange={(e) =>
-                            setCreditAmounts((prev) => ({
-                              ...prev,
-                              [w.email]: e.target.value,
-                            }))
-                          }
-                          className="w-16 bg-[#170B2B] border border-fuchsia-500/35 rounded-lg px-2 py-1 font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
-                        />
-                        <button
-                          type="button"
-                          aria-label={`Add custom USDT to ${w.email}`}
-                          onClick={() => handleAdjustSupabaseWallet(w, Math.abs(parsedCustom))}
-                          className="p-1.5 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white cursor-pointer"
-                        >
-                          <Plus className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Deduct custom USDT from ${w.email}`}
-                          onClick={() => handleAdjustSupabaseWallet(w, -Math.abs(parsedCustom))}
-                          className="p-1.5 rounded-lg bg-[#221140] hover:bg-[#301959] text-amber-300 cursor-pointer"
-                        >
-                          <Minus className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Delete wallet ${w.email}`}
-                          onClick={() => handleDeleteSupabaseWallet(w.email)}
-                          className="p-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {isResetting && w.userId && (
+                        <div className="flex items-center gap-2 pt-1 pl-2 border-l-2 border-fuchsia-500/40">
+                          <input
+                            type="text"
+                            minLength={6}
+                            value={resetPasswordValue}
+                            onChange={(e) => setResetPasswordValue(e.target.value)}
+                            placeholder="New password (min 6 chars)"
+                            className="flex-1 bg-[#170B2B] border border-fuchsia-500/35 rounded-lg px-2.5 py-1 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
+                          />
+                          <button
+                            type="button"
+                            disabled={isRowBusy}
+                            onClick={() => handleResetUserPassword(w.userId!, w.email)}
+                            className="px-2.5 py-1 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            {isRowBusy ? "Saving..." : "Save Password"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResettingUserId(null);
+                              setResetPasswordValue("");
+                            }}
+                            className="px-2 py-1 rounded-lg bg-[#170B2B] hover:bg-[#221140] text-slate-300 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+
+                      {isConfirmingDelete && w.userId && (
+                        <div className="flex items-center justify-between gap-2 pt-1 pl-2 border-l-2 border-red-500/50 text-[11px]">
+                          <span className="text-red-200">
+                            Permanently delete login &amp; wallet for {w.email}?
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={() => handleDeleteSupabaseUser(w.userId!, w.email)}
+                              className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {isRowBusy ? "Deleting..." : "Confirm Delete"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteUserId(null)}
+                              className="px-2 py-1 rounded-lg bg-[#170B2B] hover:bg-[#221140] text-slate-300 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
