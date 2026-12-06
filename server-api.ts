@@ -13,10 +13,17 @@ import type {
 } from "./src/types/reseller.js";
 
 const MSW_ENDPOINT = "https://mswpannel.shop/api/reseller_v1.php";
+const fallbackSecretSeed = [
+  process.env.MSW_API_KEY?.trim() ?? "",
+  process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "",
+  process.env.SUPABASE_SECRET_KEY?.trim() ?? "",
+]
+  .filter(Boolean)
+  .join(":");
 const SESSION_SECRET =
   process.env.SESSION_SECRET?.trim() ||
-  (process.env.MSW_API_KEY?.trim()
-    ? crypto.createHmac("sha256", process.env.MSW_API_KEY.trim()).update("rezzex-session-v1").digest("hex")
+  (fallbackSecretSeed
+    ? crypto.createHmac("sha256", fallbackSecretSeed).update("rezzex-session-v1").digest("hex")
     : crypto.randomBytes(32).toString("hex"));
 const ENV_PASSCODE_SALT = crypto.randomBytes(16).toString("hex");
 
@@ -253,6 +260,7 @@ interface SupabaseAdminUserRecord {
   balance: number;
   banned: boolean;
   banned_until?: string | null;
+  telegram_chat_id?: string | null;
   created_at: string;
   last_sign_in_at?: string | null;
 }
@@ -265,6 +273,230 @@ interface RawSupabaseAdminUser {
   banned_until?: string | null;
   app_metadata?: Record<string, unknown>;
   user_metadata?: Record<string, unknown>;
+}
+
+interface PendingOtpMetadata {
+  jti: string;
+  hash: string;
+  exp: number;
+  attempts: number;
+  sentAt: number;
+}
+
+interface EncryptedOtpChallengePayload {
+  jti: string;
+  userId: string;
+  email: string;
+  chatId: string;
+  otpHash: string;
+  exp: number;
+  sentAt: number;
+  session: Record<string, unknown>;
+}
+
+const inMemoryOtpState = new Map<string, { attempts: number; consumed: boolean }>();
+const fallbackTelegramChatIds = new Map<string, string>();
+const consumedMathCaptchaIds = new Set<string>();
+
+function getCloudflareTurnstileConfig(): { siteKey: string; secretKey: string } {
+  const siteKey = (
+    process.env.CLOUDFLARE_TURNSTILE_SITE_KEY ??
+    process.env.VITE_CLOUDFLARE_TURNSTILE_SITE_KEY ??
+    ""
+  ).trim();
+  const secretKey = (process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY ?? "").trim();
+  if (!siteKey || !secretKey) {
+    return { siteKey: "", secretKey: "" };
+  }
+  return { siteKey, secretKey };
+}
+
+interface EncryptedMathCaptchaPayload {
+  jti: string;
+  answer: number;
+  exp: number;
+}
+
+function createMathCaptchaChallenge(): { captchaToken: string; a: number; b: number } {
+  const a = crypto.randomInt(3, 25);
+  const b = crypto.randomInt(2, 20);
+  const payload: EncryptedMathCaptchaPayload = {
+    jti: crypto.randomUUID(),
+    answer: a + b,
+    exp: Date.now() + 5 * 60 * 1000,
+  };
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", getOtpAesKey(), iv);
+  const encrypted = Buffer.concat([
+    cipher.update(JSON.stringify(payload), "utf8"),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  const captchaToken = `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+  return { captchaToken, a, b };
+}
+
+function decryptMathCaptchaChallenge(token: string): EncryptedMathCaptchaPayload | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], "base64url");
+    const tag = Buffer.from(parts[1], "base64url");
+    const encrypted = Buffer.from(parts[2], "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || encrypted.length === 0) return null;
+    const decipher = crypto.createDecipheriv("aes-256-gcm", getOtpAesKey(), iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8");
+    const parsed = JSON.parse(decrypted) as EncryptedMathCaptchaPayload;
+    if (
+      !parsed ||
+      typeof parsed.jti !== "string" ||
+      typeof parsed.answer !== "number" ||
+      typeof parsed.exp !== "number"
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function verifyGateSignedToken(token: string, expectedType: "cf_gate" | "human_verified"): boolean {
+  if (!token) return false;
+  const parsed = verifySignedPayload<{ typ?: unknown; exp?: unknown }>(token);
+  return Boolean(
+    parsed &&
+      parsed.typ === expectedType &&
+      typeof parsed.exp === "number" &&
+      parsed.exp > Date.now(),
+  );
+}
+
+function getTelegramBotToken(): string {
+  return (process.env.TELEGRAM_BOT_TOKEN ?? "").trim();
+}
+
+function isValidTelegramChatId(value: string): boolean {
+  return /^-?\d{5,20}$/.test(value.trim());
+}
+
+function getAdminEnvTelegramChatId(): string {
+  const val = (process.env.ADMIN_TELEGRAM_CHAT_ID ?? "").trim();
+  return val && isValidTelegramChatId(val) ? val : "";
+}
+
+function maskTelegramChatId(chatId: string): string {
+  const cleaned = chatId.trim();
+  if (cleaned.length <= 4) return "••••";
+  return `${"•".repeat(Math.min(6, cleaned.length - 4))}${cleaned.slice(-4)}`;
+}
+
+function getOtpAesKey(): Buffer {
+  return crypto.createHash("sha256").update(`rezzex-otp-aes-v1:${SESSION_SECRET}`).digest();
+}
+
+function hashOtpCode(challengeId: string, userId: string, otp: string): string {
+  return crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(`otp:${challengeId}:${userId}:${otp}`)
+    .digest("hex");
+}
+
+function verifyOtpHash(challengeId: string, userId: string, candidateOtp: string, expectedHex: string): boolean {
+  const candidateHex = hashOtpCode(challengeId, userId, candidateOtp);
+  const a = Buffer.from(candidateHex, "hex");
+  const b = Buffer.from(expectedHex, "hex");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function encryptOtpChallenge(payload: EncryptedOtpChallengePayload): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", getOtpAesKey(), iv);
+  const json = JSON.stringify(payload);
+  const encrypted = Buffer.concat([cipher.update(json, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+
+function decryptOtpChallenge(token: string): EncryptedOtpChallengePayload | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], "base64url");
+    const tag = Buffer.from(parts[1], "base64url");
+    const encrypted = Buffer.from(parts[2], "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || encrypted.length === 0) return null;
+
+    const decipher = crypto.createDecipheriv("aes-256-gcm", getOtpAesKey(), iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8");
+    const parsed = JSON.parse(decrypted) as EncryptedOtpChallengePayload;
+    if (
+      !parsed ||
+      typeof parsed.jti !== "string" ||
+      typeof parsed.userId !== "string" ||
+      typeof parsed.email !== "string" ||
+      typeof parsed.chatId !== "string" ||
+      typeof parsed.otpHash !== "string" ||
+      typeof parsed.exp !== "number" ||
+      !parsed.session
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function callTelegramBotApi<T>(
+  botToken: string,
+  method: string,
+  body?: Record<string, unknown>,
+): Promise<{ ok: boolean; result?: T; message?: string }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: body ? "POST" : "GET",
+      headers: body
+        ? { "Content-Type": "application/json", Accept: "application/json" }
+        : { Accept: "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+    const parsed = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      result?: T;
+      description?: string;
+    } | null;
+
+    if (!res.ok || !parsed?.ok) {
+      const desc = (parsed?.description ?? "").toLowerCase();
+      let friendly = "Telegram Bot API rejected the request.";
+      if (desc.includes("chat not found") || desc.includes("bot was blocked") || desc.includes("user is deactivated")) {
+        friendly =
+          "Telegram could not reach that Chat ID. Make sure the user opened the bot in Telegram and pressed /start first.";
+      } else if (desc.includes("unauthorized") || res.status === 401 || res.status === 404) {
+        friendly = "TELEGRAM_BOT_TOKEN is invalid. Check the bot token in your server environment variables.";
+      } else if (parsed?.description) {
+        friendly = `Telegram error: ${parsed.description}`;
+      }
+      return { ok: false, message: friendly };
+    }
+    return { ok: true, result: parsed.result };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    return {
+      ok: false,
+      message: isAbort
+        ? "Telegram Bot API request timed out."
+        : "Unable to reach Telegram Bot API from server.",
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function isUserCurrentlyBanned(bannedUntil?: string | null): boolean {
@@ -663,9 +895,146 @@ export function createApiApp(): express.Express {
 
   app.get("/api/auth/config", (_req: Request, res: Response) => {
     const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
+    const { siteKey } = getCloudflareTurnstileConfig();
     res.json({
       supabaseUrl,
       supabaseAnonKey,
+      turnstileSiteKey: siteKey,
+    });
+  });
+
+  // Step 0A: Cloudflare Turnstile / Human Check Gate
+  app.post("/api/auth/verify-cloudflare", async (req: Request, res: Response) => {
+    const { secretKey } = getCloudflareTurnstileConfig();
+    const turnstileToken =
+      typeof req.body?.turnstileToken === "string" ? req.body.turnstileToken.trim() : "";
+
+    if (secretKey) {
+      if (!turnstileToken) {
+        res.status(400).json({
+          status: "error",
+          message: "Complete the Cloudflare security check to continue.",
+        });
+        return;
+      }
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const verifyRes = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            secret: secretKey,
+            response: turnstileToken,
+          }),
+          signal: controller.signal,
+        });
+        const verifyJson = (await verifyRes.json().catch(() => null)) as { success?: boolean } | null;
+        if (!verifyRes.ok || !verifyJson?.success) {
+          res.status(403).json({
+            status: "error",
+            message: "Cloudflare verification failed. Please retry the security check.",
+          });
+          return;
+        }
+      } catch {
+        res.status(502).json({
+          status: "error",
+          message: "Unable to verify Cloudflare challenge right now. Please try again.",
+        });
+        return;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    const cfGateToken = signPayload({
+      typ: "cf_gate",
+      jti: crypto.randomUUID(),
+      exp: Date.now() + 15 * 60 * 1000,
+    });
+
+    res.json({
+      status: "success",
+      cfGateToken,
+      captcha: createMathCaptchaChallenge(),
+    });
+  });
+
+  // Step 0B: Issue a fresh Sum CAPTCHA after Cloudflare verification
+  app.get("/api/auth/math-captcha", (req: Request, res: Response) => {
+    const cfGateToken =
+      typeof req.headers["x-cf-gate"] === "string"
+        ? req.headers["x-cf-gate"].trim()
+        : typeof req.query.cfGateToken === "string"
+          ? req.query.cfGateToken.trim()
+          : "";
+
+    if (!verifyGateSignedToken(cfGateToken, "cf_gate")) {
+      res.status(403).json({
+        status: "error",
+        message: "Complete Cloudflare verification first.",
+      });
+      return;
+    }
+
+    res.json({
+      status: "success",
+      ...createMathCaptchaChallenge(),
+    });
+  });
+
+  // Step 0C: Verify Sum CAPTCHA answer and issue humanProofToken for login
+  app.post("/api/auth/verify-math-captcha", (req: Request, res: Response) => {
+    const cfGateToken = typeof req.body?.cfGateToken === "string" ? req.body.cfGateToken.trim() : "";
+    const captchaToken = typeof req.body?.captchaToken === "string" ? req.body.captchaToken.trim() : "";
+    const rawAnswer = typeof req.body?.answer === "string" ? req.body.answer.trim() : String(req.body?.answer ?? "").trim();
+
+    if (!verifyGateSignedToken(cfGateToken, "cf_gate")) {
+      res.status(403).json({
+        status: "error",
+        code: "CF_GATE_EXPIRED",
+        message: "Cloudflare check expired. Please verify again.",
+      });
+      return;
+    }
+
+    const parsed = captchaToken ? decryptMathCaptchaChallenge(captchaToken) : null;
+    if (!parsed || Date.now() > parsed.exp || consumedMathCaptchaIds.has(parsed.jti)) {
+      res.status(400).json({
+        status: "error",
+        message: "Sum CAPTCHA expired. Solve the new calculation below.",
+        nextCaptcha: createMathCaptchaChallenge(),
+      });
+      return;
+    }
+
+    // Always burn each puzzle once attempted so bots cannot brute-force a single puzzle
+    consumedMathCaptchaIds.add(parsed.jti);
+    if (consumedMathCaptchaIds.size > 5000) {
+      consumedMathCaptchaIds.clear();
+    }
+
+    const numericAnswer = Number(rawAnswer);
+    if (!/^-?\d{1,4}$/.test(rawAnswer) || !Number.isInteger(numericAnswer) || numericAnswer !== parsed.answer) {
+      res.status(400).json({
+        status: "error",
+        message: "Incorrect sum. Please solve the new calculation.",
+        nextCaptcha: createMathCaptchaChallenge(),
+      });
+      return;
+    }
+
+    const humanProofToken = signPayload({
+      typ: "human_verified",
+      jti: crypto.randomUUID(),
+      exp: Date.now() + 15 * 60 * 1000,
+    });
+
+    res.json({
+      status: "success",
+      humanProofToken,
     });
   });
 
@@ -787,6 +1156,477 @@ export function createApiApp(): express.Express {
         role: "customer",
         balance: record.balance,
       },
+    });
+  });
+
+  // Sign-In Step 1 (Requires verified Cloudflare + Sum CAPTCHA proof; Password check + optional Telegram OTP)
+  app.post("/api/auth/login-step1", async (req: Request, res: Response) => {
+    const identifier = typeof req.body?.identifier === "string" ? req.body.identifier.trim() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const humanProofToken =
+      typeof req.body?.humanProofToken === "string" ? req.body.humanProofToken.trim() : "";
+
+    if (!verifyGateSignedToken(humanProofToken, "human_verified")) {
+      res.status(403).json({
+        status: "error",
+        code: "HUMAN_VERIFICATION_REQUIRED",
+        message: "Verification expired. Complete Cloudflare & Sum CAPTCHA to sign in.",
+      });
+      return;
+    }
+
+    if (!identifier || !password) {
+      res.status(400).json({
+        status: "error",
+        message: "Enter your username or email and password.",
+      });
+      return;
+    }
+
+    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
+    if (!supabaseUrl || !supabaseAnonKey) {
+      res.status(503).json({
+        status: "error",
+        message:
+          "Supabase authentication is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your environment variables.",
+      });
+      return;
+    }
+
+    const email = resolveServerLoginEmail(identifier);
+    try {
+      const tokenRes = await fetch(`${supabaseUrl}/auth/v1/token?grant_type=password`, {
+        method: "POST",
+        headers: {
+          apikey: supabaseAnonKey,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ email, password }),
+      });
+
+      const tokenData = (await tokenRes.json().catch(() => null)) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        expires_at?: number;
+        token_type?: string;
+        user?: RawSupabaseAdminUser;
+        error_description?: string;
+        msg?: string;
+        message?: string;
+      } | null;
+
+      if (!tokenRes.ok || !tokenData?.access_token || !tokenData?.refresh_token || !tokenData?.user?.id) {
+        const rawErr = (
+          tokenData?.error_description ??
+          tokenData?.msg ??
+          tokenData?.message ??
+          "Invalid login credentials"
+        ).trim();
+        const lower = rawErr.toLowerCase();
+        let friendly = rawErr;
+        if (lower.includes("invalid login credentials")) {
+          friendly = `Invalid username/email or password for "${email}".`;
+        } else if (lower.includes("email not confirmed")) {
+          friendly = "Email address is not confirmed in Supabase.";
+        } else if (lower.includes("banned") || lower.includes("suspended")) {
+          friendly = "This account has been suspended by the administrator.";
+        }
+        res.status(401).json({ status: "error", message: friendly });
+        return;
+      }
+
+      const userId = tokenData.user.id;
+      const serviceKey = getSupabaseServiceRoleKey();
+      let freshAppMeta: Record<string, unknown> = tokenData.user.app_metadata ?? {};
+
+      if (serviceKey) {
+        const adminUserRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+          headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+        }).catch(() => null);
+        if (adminUserRes?.ok) {
+          const adminUser = (await adminUserRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
+          if (adminUser?.app_metadata) {
+            freshAppMeta = adminUser.app_metadata;
+          }
+        }
+      }
+
+      const isAdminAccount = isProtectedAdminAccount(
+        tokenData.user.email ?? email,
+        freshAppMeta,
+        tokenData.user.user_metadata,
+      );
+      const savedChatId =
+        typeof freshAppMeta.telegram_chat_id === "string" ? freshAppMeta.telegram_chat_id.trim() : "";
+      const fallbackChatId = fallbackTelegramChatIds.get(email.toLowerCase()) ?? "";
+      const telegramChatId =
+        savedChatId ||
+        fallbackChatId ||
+        (isAdminAccount && getTelegramBotToken() ? getAdminEnvTelegramChatId() : "");
+
+      if (!telegramChatId) {
+        res.json({
+          status: "success",
+          otpRequired: false,
+          session: {
+            access_token: tokenData.access_token,
+            refresh_token: tokenData.refresh_token,
+            expires_in: tokenData.expires_in,
+            expires_at: tokenData.expires_at,
+            token_type: tokenData.token_type,
+            user: tokenData.user,
+          },
+        });
+        return;
+      }
+
+      const botToken = getTelegramBotToken();
+      if (!botToken) {
+        res.status(503).json({
+          status: "error",
+          message:
+            "Telegram Bot OTP is required for this account, but TELEGRAM_BOT_TOKEN is not configured in server environment variables.",
+        });
+        return;
+      }
+
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      const challengeId = crypto.randomUUID();
+      const now = Date.now();
+      const exp = now + 5 * 60 * 1000;
+      const otpHash = hashOtpCode(challengeId, userId, otpCode);
+
+      const tgSend = await callTelegramBotApi(botToken, "sendMessage", {
+        chat_id: telegramChatId,
+        text: `REZZEXLICENCEDASHBOARD Login OTP\n\nAccount: ${email}\nCode: ${otpCode}\n\nValid for 5 minutes. Do not share this code.`,
+      });
+
+      if (!tgSend.ok) {
+        res.status(502).json({
+          status: "error",
+          message: tgSend.message ?? "Could not send Telegram OTP.",
+        });
+        return;
+      }
+
+      if (serviceKey) {
+        const pendingMeta: PendingOtpMetadata = {
+          jti: challengeId,
+          hash: otpHash,
+          exp,
+          attempts: 0,
+          sentAt: now,
+        };
+        await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+          method: "PUT",
+          headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            app_metadata: {
+              ...freshAppMeta,
+              telegram_otp_pending: pendingMeta,
+            },
+          }),
+        }).catch(() => null);
+      }
+
+      inMemoryOtpState.set(challengeId, { attempts: 0, consumed: false });
+
+      const challengeToken = encryptOtpChallenge({
+        jti: challengeId,
+        userId,
+        email,
+        chatId: telegramChatId,
+        otpHash,
+        exp,
+        sentAt: now,
+        session: {
+          access_token: tokenData.access_token,
+          refresh_token: tokenData.refresh_token,
+          expires_in: tokenData.expires_in,
+          expires_at: tokenData.expires_at,
+          token_type: tokenData.token_type,
+          user: tokenData.user,
+        },
+      });
+
+      res.json({
+        status: "otp_required",
+        otpRequired: true,
+        challengeToken,
+        maskedTarget: maskTelegramChatId(telegramChatId),
+        expiresInSeconds: 300,
+      });
+    } catch {
+      res.status(502).json({
+        status: "error",
+        message: "Unable to verify login credentials with authentication server.",
+      });
+    }
+  });
+
+  // Sign-In Step 2 (Verify 6-digit Telegram Bot OTP)
+  app.post("/api/auth/verify-telegram-otp", async (req: Request, res: Response) => {
+    const challengeToken =
+      typeof req.body?.challengeToken === "string" ? req.body.challengeToken.trim() : "";
+    const rawOtp = typeof req.body?.otp === "string" ? req.body.otp.replace(/\s+/g, "") : "";
+
+    if (!challengeToken || !/^\d{6}$/.test(rawOtp)) {
+      res.status(400).json({
+        status: "error",
+        message: "Enter the valid 6-digit OTP code sent to Telegram.",
+      });
+      return;
+    }
+
+    const payload = decryptOtpChallenge(challengeToken);
+    if (!payload) {
+      res.status(401).json({
+        status: "error",
+        message: "OTP session is invalid. Please sign in again.",
+      });
+      return;
+    }
+
+    if (Date.now() > payload.exp) {
+      res.status(401).json({
+        status: "error",
+        message: "This OTP code has expired. Request a new code or sign in again.",
+      });
+      return;
+    }
+
+    const memState = inMemoryOtpState.get(payload.jti);
+    if (memState?.consumed) {
+      res.status(401).json({
+        status: "error",
+        message: "This OTP code has already been used. Please sign in again.",
+      });
+      return;
+    }
+    if (memState && memState.attempts >= 5) {
+      res.status(429).json({
+        status: "error",
+        message: "Too many incorrect OTP attempts. Please sign in again.",
+      });
+      return;
+    }
+
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    let appMeta: Record<string, unknown> | null = null;
+    let pendingMeta: PendingOtpMetadata | null = null;
+
+    if (supabaseUrl && serviceKey) {
+      const userRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
+        headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+      }).catch(() => null);
+      if (userRes?.ok) {
+        const userObj = (await userRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
+        if (userObj) {
+          if (isUserCurrentlyBanned(userObj.banned_until)) {
+            res.status(403).json({
+              status: "error",
+              message: "This account has been suspended by the administrator.",
+            });
+            return;
+          }
+          appMeta = userObj.app_metadata ?? {};
+          const rawPending = appMeta.telegram_otp_pending as Partial<PendingOtpMetadata> | undefined;
+          if (!rawPending || rawPending.jti !== payload.jti) {
+            res.status(401).json({
+              status: "error",
+              message: "This OTP challenge is no longer active. Request a new code or sign in again.",
+            });
+            return;
+          }
+          if (typeof rawPending.exp === "number" && Date.now() > rawPending.exp) {
+            res.status(401).json({
+              status: "error",
+              message: "This OTP code has expired. Request a new code or sign in again.",
+            });
+            return;
+          }
+          if (typeof rawPending.attempts === "number" && rawPending.attempts >= 5) {
+            res.status(429).json({
+              status: "error",
+              message: "Too many incorrect OTP attempts. Please sign in again.",
+            });
+            return;
+          }
+          pendingMeta = {
+            jti: rawPending.jti,
+            hash: typeof rawPending.hash === "string" ? rawPending.hash : payload.otpHash,
+            exp: typeof rawPending.exp === "number" ? rawPending.exp : payload.exp,
+            attempts: typeof rawPending.attempts === "number" ? rawPending.attempts : 0,
+            sentAt: typeof rawPending.sentAt === "number" ? rawPending.sentAt : payload.sentAt,
+          };
+        }
+      }
+    }
+
+    const expectedHash = pendingMeta?.hash ?? payload.otpHash;
+    const isMatch = verifyOtpHash(payload.jti, payload.userId, rawOtp, expectedHash);
+
+    if (!isMatch) {
+      const nextAttempts = (pendingMeta?.attempts ?? memState?.attempts ?? 0) + 1;
+      inMemoryOtpState.set(payload.jti, {
+        attempts: nextAttempts,
+        consumed: nextAttempts >= 5,
+      });
+
+      if (supabaseUrl && serviceKey && appMeta && pendingMeta) {
+        const updatedPending =
+          nextAttempts >= 5 ? null : { ...pendingMeta, attempts: nextAttempts };
+        await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
+          method: "PUT",
+          headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            app_metadata: {
+              ...appMeta,
+              telegram_otp_pending: updatedPending,
+            },
+          }),
+        }).catch(() => null);
+      }
+
+      const remaining = Math.max(0, 5 - nextAttempts);
+      res.status(remaining === 0 ? 429 : 401).json({
+        status: "error",
+        message:
+          remaining === 0
+            ? "Too many incorrect OTP attempts. Please sign in again."
+            : `Incorrect OTP code. ${remaining} ${remaining === 1 ? "attempt" : "attempts"} remaining.`,
+      });
+      return;
+    }
+
+    // Valid OTP — burn single-use state and return authenticated session
+    inMemoryOtpState.set(payload.jti, { attempts: 0, consumed: true });
+    if (supabaseUrl && serviceKey && appMeta) {
+      await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
+        method: "PUT",
+        headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          app_metadata: {
+            ...appMeta,
+            telegram_otp_pending: null,
+          },
+        }),
+      }).catch(() => null);
+    }
+
+    res.json({
+      status: "success",
+      session: payload.session,
+    });
+  });
+
+  // Resend 6-digit Telegram OTP during an active challenge
+  app.post("/api/auth/resend-telegram-otp", async (req: Request, res: Response) => {
+    const challengeToken =
+      typeof req.body?.challengeToken === "string" ? req.body.challengeToken.trim() : "";
+    const payload = challengeToken ? decryptOtpChallenge(challengeToken) : null;
+    if (!payload) {
+      res.status(401).json({
+        status: "error",
+        message: "OTP session is invalid or expired. Please sign in again.",
+      });
+      return;
+    }
+
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(503).json({
+        status: "error",
+        message: "TELEGRAM_BOT_TOKEN is not configured on the server.",
+      });
+      return;
+    }
+
+    const now = Date.now();
+    if (now - payload.sentAt < 25_000) {
+      const waitSec = Math.ceil((25_000 - (now - payload.sentAt)) / 1000);
+      res.status(429).json({
+        status: "error",
+        message: `Please wait ${waitSec}s before requesting another OTP.`,
+      });
+      return;
+    }
+
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    let appMeta: Record<string, unknown> = {};
+
+    if (supabaseUrl && serviceKey) {
+      const userRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
+        headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+      }).catch(() => null);
+      if (userRes?.ok) {
+        const userObj = (await userRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
+        if (userObj?.app_metadata) {
+          appMeta = userObj.app_metadata;
+        }
+      }
+    }
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const nextJti = crypto.randomUUID();
+    const nextExp = now + 5 * 60 * 1000;
+    const nextHash = hashOtpCode(nextJti, payload.userId, otpCode);
+
+    const tgSend = await callTelegramBotApi(botToken, "sendMessage", {
+      chat_id: payload.chatId,
+      text: `REZZEXLICENCEDASHBOARD Login OTP\n\nAccount: ${payload.email}\nCode: ${otpCode}\n\nValid for 5 minutes. Do not share this code.`,
+    });
+
+    if (!tgSend.ok) {
+      res.status(502).json({
+        status: "error",
+        message: tgSend.message ?? "Could not resend Telegram OTP.",
+      });
+      return;
+    }
+
+    inMemoryOtpState.set(payload.jti, { attempts: 0, consumed: true });
+    inMemoryOtpState.set(nextJti, { attempts: 0, consumed: false });
+
+    if (supabaseUrl && serviceKey) {
+      await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
+        method: "PUT",
+        headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          app_metadata: {
+            ...appMeta,
+            telegram_otp_pending: {
+              jti: nextJti,
+              hash: nextHash,
+              exp: nextExp,
+              attempts: 0,
+              sentAt: now,
+            },
+          },
+        }),
+      }).catch(() => null);
+    }
+
+    const nextChallengeToken = encryptOtpChallenge({
+      jti: nextJti,
+      userId: payload.userId,
+      email: payload.email,
+      chatId: payload.chatId,
+      otpHash: nextHash,
+      exp: nextExp,
+      sentAt: now,
+      session: payload.session,
+    });
+
+    res.json({
+      status: "otp_required",
+      challengeToken: nextChallengeToken,
+      maskedTarget: maskTelegramChatId(payload.chatId),
+      expiresInSeconds: 300,
     });
   });
 
@@ -1183,6 +2023,10 @@ export function createApiApp(): express.Express {
           const isAdm = isProtectedAdminAccount(emailLower, u.app_metadata, u.user_metadata);
           const metaBal = Number(u.user_metadata?.balance);
           const fallbackBal = Number.isFinite(metaBal) && metaBal >= 0 ? roundUsdt(metaBal) : 0;
+          const tgChatId =
+            typeof u.app_metadata?.telegram_chat_id === "string" && u.app_metadata.telegram_chat_id.trim()
+              ? u.app_metadata.telegram_chat_id.trim()
+              : null;
           return {
             id: u.id,
             email: emailLower,
@@ -1191,6 +2035,7 @@ export function createApiApp(): express.Express {
             balance: walletMap.get(emailLower) ?? fallbackBal,
             banned: isUserCurrentlyBanned(u.banned_until),
             banned_until: u.banned_until ?? null,
+            telegram_chat_id: tgChatId,
             created_at: u.created_at ?? new Date().toISOString(),
             last_sign_in_at: u.last_sign_in_at ?? null,
           };
@@ -1220,6 +2065,16 @@ export function createApiApp(): express.Express {
     const identifier = typeof req.body?.identifier === "string" ? req.body.identifier.trim() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     const initialBalance = Number(req.body?.balance ?? 0);
+    const rawTelegramChatId =
+      typeof req.body?.telegramChatId === "string" ? req.body.telegramChatId.trim() : "";
+
+    if (rawTelegramChatId && !isValidTelegramChatId(rawTelegramChatId)) {
+      res.status(400).json({
+        status: "error",
+        message: "Telegram Chat ID must be a numeric ID (5 to 20 digits, e.g. 123456789).",
+      });
+      return;
+    }
 
     const email = resolveServerLoginEmail(identifier);
     if (!email || email.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -1269,6 +2124,9 @@ export function createApiApp(): express.Express {
           email,
           password,
           email_confirm: true,
+          ...(rawTelegramChatId
+            ? { app_metadata: { telegram_chat_id: rawTelegramChatId } }
+            : {}),
           user_metadata: {
             username: displayName,
             role: "customer",
@@ -1344,6 +2202,7 @@ export function createApiApp(): express.Express {
           role: "customer",
           balance: roundedBalance,
           banned: false,
+          telegram_chat_id: rawTelegramChatId || null,
           created_at: createdData.created_at ?? new Date().toISOString(),
         },
       });
@@ -1528,6 +2387,309 @@ export function createApiApp(): express.Express {
       res.status(502).json({ status: "error", message: "Failed to reach Supabase Auth Admin API." });
     }
   });
+
+  // Telegram Bot OTP Status, Test Message & Per-User Chat ID Assignment
+  app.get("/api/admin/telegram-status", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const botToken = getTelegramBotToken();
+    const adminEnvChatId = getAdminEnvTelegramChatId() || null;
+    const jti = req.sessionUser?.jti ?? "";
+    const currentAdminUserId = jti.startsWith("sb:") ? jti.slice(3) : null;
+    const currentAdminEmail = req.sessionUser?.email ?? null;
+    let currentAdminTelegramChatId: string | null = null;
+
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    if (supabaseUrl && serviceKey && currentAdminUserId) {
+      const adminRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${currentAdminUserId}`, {
+        headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+      }).catch(() => null);
+      if (adminRes?.ok) {
+        const adminObj = (await adminRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
+        const saved =
+          typeof adminObj?.app_metadata?.telegram_chat_id === "string"
+            ? adminObj.app_metadata.telegram_chat_id.trim()
+            : "";
+        currentAdminTelegramChatId = saved || null;
+      }
+    }
+    if (!currentAdminTelegramChatId && currentAdminEmail) {
+      currentAdminTelegramChatId =
+        fallbackTelegramChatIds.get(currentAdminEmail.trim().toLowerCase()) ?? null;
+    }
+    const fallbackChatIds = Object.fromEntries(fallbackTelegramChatIds.entries());
+
+    if (!botToken) {
+      res.json({
+        status: "success",
+        configured: false,
+        botUsername: null,
+        botName: null,
+        adminEnvChatId,
+        currentAdminUserId,
+        currentAdminEmail,
+        currentAdminTelegramChatId,
+        fallbackChatIds,
+      });
+      return;
+    }
+
+    const tg = await callTelegramBotApi<{ username?: string; first_name?: string }>(botToken, "getMe");
+    if (!tg.ok) {
+      res.json({
+        status: "success",
+        configured: false,
+        error: tg.message,
+        botUsername: null,
+        botName: null,
+        adminEnvChatId,
+        currentAdminUserId,
+        currentAdminEmail,
+        currentAdminTelegramChatId,
+        fallbackChatIds,
+      });
+      return;
+    }
+
+    res.json({
+      status: "success",
+      configured: true,
+      botUsername: tg.result?.username ? `@${tg.result.username}` : null,
+      botName: tg.result?.first_name ?? null,
+      adminEnvChatId,
+      currentAdminUserId,
+      currentAdminEmail,
+      currentAdminTelegramChatId,
+      fallbackChatIds,
+    });
+  });
+
+  app.post("/api/admin/telegram-assign", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
+    const providedUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ status: "error", message: "Enter a valid account email." });
+      return;
+    }
+    if (chatId && !isValidTelegramChatId(chatId)) {
+      res.status(400).json({
+        status: "error",
+        message: "Telegram Chat ID must be a numeric ID (5 to 20 digits, e.g. 6530110763).",
+      });
+      return;
+    }
+
+    const callerEmail = (req.sessionUser?.email ?? "").trim().toLowerCase();
+    const isSelf = Boolean(callerEmail && email === callerEmail);
+    if (isProtectedAdminAccount(email) && !isSelf) {
+      res.status(403).json({ status: "error", message: "Cannot modify another administrator account." });
+      return;
+    }
+
+    const { supabaseUrl } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    if (supabaseUrl && serviceKey) {
+      try {
+        let targetUser: RawSupabaseAdminUser | null = null;
+        if (/^[0-9a-fA-F-]{36}$/.test(providedUserId)) {
+          const directRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${providedUserId}`, {
+            headers: buildSupabaseServiceHeaders(serviceKey),
+          });
+          if (directRes.ok) {
+            targetUser = (await directRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
+          }
+        }
+        if (!targetUser) {
+          const listRes = await fetch(`${supabaseUrl}/auth/v1/admin/users?page=1&per_page=200`, {
+            headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+          });
+          if (listRes.ok) {
+            const listJson = (await listRes.json().catch(() => null)) as {
+              users?: RawSupabaseAdminUser[];
+            } | null;
+            targetUser =
+              (listJson?.users ?? []).find((u) => (u.email ?? "").trim().toLowerCase() === email) ?? null;
+          }
+        }
+
+        if (targetUser?.id) {
+          const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${targetUser.id}`, {
+            method: "PUT",
+            headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              app_metadata: {
+                ...(targetUser.app_metadata ?? {}),
+                telegram_chat_id: chatId || null,
+                telegram_otp_pending: null,
+              },
+            }),
+          });
+          if (!updateRes.ok) {
+            const errBody = (await updateRes.json().catch(() => null)) as {
+              message?: string;
+              msg?: string;
+            } | null;
+            res.status(400).json({
+              status: "error",
+              message: errBody?.message ?? errBody?.msg ?? "Could not save Telegram Chat ID in Supabase.",
+            });
+            return;
+          }
+          fallbackTelegramChatIds.delete(email);
+          res.json({
+            status: "success",
+            telegram_chat_id: chatId || null,
+            persistence: "supabase",
+          });
+          return;
+        }
+      } catch {
+        res.status(502).json({
+          status: "error",
+          message: "Failed to communicate with Supabase Auth Admin API.",
+        });
+        return;
+      }
+    }
+
+    if (chatId) {
+      fallbackTelegramChatIds.set(email, chatId);
+    } else {
+      fallbackTelegramChatIds.delete(email);
+    }
+    res.json({
+      status: "success",
+      telegram_chat_id: chatId || null,
+      persistence: "session",
+    });
+  });
+
+  app.post("/api/admin/telegram-test", requireAdmin, async (req: Request, res: Response) => {
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(503).json({
+        status: "error",
+        message: "TELEGRAM_BOT_TOKEN is not configured in server environment variables.",
+      });
+      return;
+    }
+
+    const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
+    if (!isValidTelegramChatId(chatId)) {
+      res.status(400).json({
+        status: "error",
+        message: "Enter a valid numeric Telegram Chat ID (e.g. 123456789).",
+      });
+      return;
+    }
+
+    const tg = await callTelegramBotApi(botToken, "sendMessage", {
+      chat_id: chatId,
+      text: "REZZEXLICENCEDASHBOARD Test Message\n\nTelegram Bot OTP delivery is connected and working for this Chat ID.",
+    });
+
+    if (!tg.ok) {
+      res.status(502).json({
+        status: "error",
+        message: tg.message ?? "Could not send test message to Telegram.",
+      });
+      return;
+    }
+
+    res.json({ status: "success" });
+  });
+
+  app.post(
+    "/api/admin/supabase-users/:userId/telegram",
+    requireAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { supabaseUrl } = getSupabaseServerConfig();
+      const serviceKey = getSupabaseServiceRoleKey();
+      if (!supabaseUrl || !serviceKey) {
+        res.status(503).json({
+          status: "error",
+          message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
+        });
+        return;
+      }
+
+      const userId = typeof req.params.userId === "string" ? req.params.userId.trim() : "";
+      const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
+      if (!/^[0-9a-fA-F-]{36}$/.test(userId)) {
+        res.status(400).json({ status: "error", message: "Invalid user ID." });
+        return;
+      }
+      if (chatId && !isValidTelegramChatId(chatId)) {
+        res.status(400).json({
+          status: "error",
+          message: "Telegram Chat ID must be a numeric ID (5 to 20 digits, e.g. 123456789).",
+        });
+        return;
+      }
+
+      try {
+        const targetRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+          headers: buildSupabaseServiceHeaders(serviceKey),
+        });
+        if (!targetRes.ok) {
+          res.status(404).json({ status: "error", message: "Supabase user not found." });
+          return;
+        }
+        const target = (await targetRes.json()) as RawSupabaseAdminUser;
+        const isTargetAdmin = isProtectedAdminAccount(
+          target.email,
+          target.app_metadata,
+          target.user_metadata,
+        );
+        const isSelf =
+          Boolean(target.email) &&
+          target.email!.toLowerCase() === (req.sessionUser?.email ?? "").toLowerCase();
+
+        if (isTargetAdmin && !isSelf) {
+          res.status(403).json({
+            status: "error",
+            message: "Cannot modify another administrator account.",
+          });
+          return;
+        }
+
+        const nextAppMeta: Record<string, unknown> = {
+          ...(target.app_metadata ?? {}),
+          telegram_chat_id: chatId || null,
+          telegram_otp_pending: null,
+        };
+
+        const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+          method: "PUT",
+          headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+          body: JSON.stringify({ app_metadata: nextAppMeta }),
+        });
+
+        if (!updateRes.ok) {
+          const errBody = (await updateRes.json().catch(() => null)) as {
+            message?: string;
+            msg?: string;
+          } | null;
+          res.status(400).json({
+            status: "error",
+            message: errBody?.message ?? errBody?.msg ?? "Could not update Telegram Chat ID.",
+          });
+          return;
+        }
+
+        res.json({
+          status: "success",
+          telegram_chat_id: chatId || null,
+        });
+      } catch {
+        res.status(502).json({
+          status: "error",
+          message: "Failed to reach Supabase Auth Admin API.",
+        });
+      }
+    },
+  );
 
   app.post("/api/admin/customers", requireAdmin, (req: Request, res: Response) => {
     const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";

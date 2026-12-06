@@ -9,6 +9,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Send,
   Shield,
   Trash2,
   UserPlus,
@@ -40,8 +41,21 @@ interface SupabaseAdminUser {
   role: "admin" | "customer";
   balance: number;
   banned: boolean;
+  telegram_chat_id?: string | null;
   created_at: string;
   last_sign_in_at?: string | null;
+}
+
+interface TelegramBotStatus {
+  configured: boolean;
+  botUsername: string | null;
+  botName: string | null;
+  adminEnvChatId?: string | null;
+  currentAdminUserId?: string | null;
+  currentAdminEmail?: string | null;
+  currentAdminTelegramChatId?: string | null;
+  fallbackChatIds?: Record<string, string>;
+  error?: string;
 }
 
 interface AdminOverviewResponse {
@@ -94,14 +108,24 @@ export function AdminPanelView({
   const [newUsername, setNewUsername] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [newBalanceUsdt, setNewBalanceUsdt] = useState("10");
+  const [newTelegramChatId, setNewTelegramChatId] = useState("");
   const [creatingCustomer, setCreatingCustomer] = useState(false);
   const [creditAmounts, setCreditAmounts] = useState<Record<string, string>>({});
 
-  // Inline user management controls (password reset & delete confirmation)
+  // Inline user management controls (password reset, Telegram OTP & delete confirmation)
   const [resettingUserId, setResettingUserId] = useState<string | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState("");
+  const [editingTelegramEmail, setEditingTelegramEmail] = useState<string | null>(null);
+  const [editingTelegramValue, setEditingTelegramValue] = useState("");
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+
+  // Telegram Bot OTP (2FA) Admin controls
+  const [telegramStatus, setTelegramStatus] = useState<TelegramBotStatus | null>(null);
+  const [fallbackChatIds, setFallbackChatIds] = useState<Record<string, string>>({});
+  const [adminTelegramInput, setAdminTelegramInput] = useState("");
+  const [testingTelegram, setTestingTelegram] = useState(false);
+  const [savingAdminTelegram, setSavingAdminTelegram] = useState(false);
 
   // Pricing & storefront controls
   const [multiplierInput, setMultiplierInput] = useState("4");
@@ -162,6 +186,36 @@ export function AdminPanelView({
     }
   }, []);
 
+  const loadTelegramStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/admin/telegram-status", {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) return;
+      const data = await parseJsonSafe<TelegramBotStatus & { status: string }>(res);
+      if (data && data.status === "success") {
+        setTelegramStatus({
+          configured: Boolean(data.configured),
+          botUsername: data.botUsername ?? null,
+          botName: data.botName ?? null,
+          adminEnvChatId: data.adminEnvChatId ?? null,
+          currentAdminUserId: data.currentAdminUserId ?? null,
+          currentAdminEmail: data.currentAdminEmail ?? null,
+          currentAdminTelegramChatId: data.currentAdminTelegramChatId ?? null,
+          fallbackChatIds: data.fallbackChatIds,
+          error: data.error,
+        });
+        setFallbackChatIds(data.fallbackChatIds ?? {});
+        const initialChatId = data.currentAdminTelegramChatId || data.adminEnvChatId || "";
+        if (initialChatId) {
+          setAdminTelegramInput((prev) => prev || initialChatId);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [authToken]);
+
   const loadSupabaseUsers = useCallback(async () => {
     try {
       const res = await fetch("/api/admin/supabase-users", {
@@ -175,7 +229,12 @@ export function AdminPanelView({
       }>(res);
       if (data && data.status === "success") {
         setSbAdminEnabled(Boolean(data.configured));
-        setSbUsers(Array.isArray(data.users) ? data.users : []);
+        const list = Array.isArray(data.users) ? data.users : [];
+        setSbUsers(list);
+        const adminRow = list.find((u) => u.role === "admin");
+        if (adminRow) {
+          setAdminTelegramInput(adminRow.telegram_chat_id ?? "");
+        }
       }
     } catch {
       // Non-fatal fallback to wallets table only
@@ -186,7 +245,7 @@ export function AdminPanelView({
     setLoadingOverview(true);
     setOverviewError(null);
     try {
-      await Promise.all([loadSupabaseWallets(), loadSupabaseUsers()]);
+      await Promise.all([loadSupabaseWallets(), loadSupabaseUsers(), loadTelegramStatus()]);
 
       const res = await fetch("/api/admin/overview", {
         headers: { Authorization: `Bearer ${authToken}` },
@@ -228,7 +287,7 @@ export function AdminPanelView({
     } finally {
       setLoadingOverview(false);
     }
-  }, [authToken, loadSupabaseUsers, loadSupabaseWallets, onUnauthorized]);
+  }, [authToken, loadSupabaseUsers, loadSupabaseWallets, loadTelegramStatus, onUnauthorized]);
 
   useEffect(() => {
     loadOverview();
@@ -270,6 +329,7 @@ export function AdminPanelView({
             identifier,
             password: newPassword,
             balance: initialBal,
+            telegramChatId: newTelegramChatId.trim(),
           }),
         });
         const data = await parseJsonSafe<{
@@ -287,6 +347,7 @@ export function AdminPanelView({
         setNewUsername("");
         setNewPassword("");
         setNewBalanceUsdt("10");
+        setNewTelegramChatId("");
         setActionNotice(
           `Created login "${data.user?.email ?? resolvedEmail}" with $${initialBal.toFixed(2)} USDT${
             data.walletSynced === false ? " (run wallet SQL setup to enable balance sync)." : "."
@@ -321,15 +382,38 @@ export function AdminPanelView({
           return;
         }
 
+        let tgNoticeSuffix = "";
+        if (newTelegramChatId.trim()) {
+          const tgRes = await fetch("/api/admin/telegram-assign", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              email: resolvedEmail,
+              userId: existingAuthUser?.id,
+              chatId: newTelegramChatId.trim(),
+            }),
+          });
+          const tgData = await parseJsonSafe<{ status: string; message?: string }>(tgRes);
+          if (!tgRes.ok || tgData?.status !== "success") {
+            setSbError(tgData?.message ?? "Wallet updated, but could not save Telegram Chat ID.");
+          } else {
+            tgNoticeSuffix = ` + TG OTP (${newTelegramChatId.trim()})`;
+          }
+        }
+
         setNewUsername("");
         setNewPassword("");
         setNewBalanceUsdt("10");
+        setNewTelegramChatId("");
         setActionNotice(
           existingWallet || existingAuthUser
-            ? `Added $${initialBal.toFixed(2)} USDT to "${resolvedEmail}" (new balance: $${nextBalance.toFixed(2)} USDT).`
-            : `Created wallet for "${resolvedEmail}" with $${nextBalance.toFixed(2)} USDT.`,
+            ? `Added $${initialBal.toFixed(2)} USDT to "${resolvedEmail}" (new balance: $${nextBalance.toFixed(2)} USDT)${tgNoticeSuffix}.`
+            : `Created wallet for "${resolvedEmail}" with $${nextBalance.toFixed(2)} USDT${tgNoticeSuffix}.`,
         );
-        await Promise.all([loadSupabaseWallets(), loadSupabaseUsers()]);
+        await Promise.all([loadSupabaseWallets(), loadSupabaseUsers(), loadTelegramStatus()]);
         return;
       }
 
@@ -510,6 +594,92 @@ export function AdminPanelView({
       setSbError("Network error while deleting customer account.");
     } finally {
       setBusyUserId(null);
+    }
+  };
+
+  const handleSaveUserTelegram = async (
+    userId: string | undefined,
+    email: string,
+    chatId: string,
+    isAdminSelf = false,
+  ) => {
+    if (isAdminSelf) {
+      setSavingAdminTelegram(true);
+    } else {
+      setBusyUserId(userId || email);
+    }
+    setSbError(null);
+    setActionNotice(null);
+
+    try {
+      const cleaned = chatId.trim();
+      const res = await fetch("/api/admin/telegram-assign", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ email, userId, chatId: cleaned }),
+      });
+      const data = await parseJsonSafe<{
+        status: string;
+        message?: string;
+        telegram_chat_id?: string | null;
+        persistence?: "supabase" | "session";
+      }>(res);
+      if (!res.ok || !data || data.status !== "success") {
+        setSbError(data?.message ?? "Could not update Telegram Chat ID.");
+        return;
+      }
+
+      if (!isAdminSelf) {
+        setEditingTelegramEmail(null);
+        setEditingTelegramValue("");
+      }
+      setActionNotice(
+        data.telegram_chat_id
+          ? `Telegram OTP enabled for "${email}" (Chat ID: ${data.telegram_chat_id}${
+              data.persistence === "session" ? " · active server session" : ""
+            }).`
+          : `Telegram OTP disabled for "${email}".`,
+      );
+      await Promise.all([loadSupabaseUsers(), loadTelegramStatus()]);
+    } catch {
+      setSbError("Network error while updating Telegram OTP settings.");
+    } finally {
+      setSavingAdminTelegram(false);
+      setBusyUserId(null);
+    }
+  };
+
+  const handleTestTelegramChatId = async (chatId: string) => {
+    const cleaned = chatId.trim();
+    if (!cleaned) {
+      setSbError("Enter a numeric Telegram Chat ID before sending a test message.");
+      return;
+    }
+    setTestingTelegram(true);
+    setSbError(null);
+    setActionNotice(null);
+    try {
+      const res = await fetch("/api/admin/telegram-test", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ chatId: cleaned }),
+      });
+      const data = await parseJsonSafe<{ status: string; message?: string }>(res);
+      if (!res.ok || !data || data.status !== "success") {
+        setSbError(data?.message ?? "Could not send test message.");
+        return;
+      }
+      setActionNotice(`Test Telegram message delivered to Chat ID ${cleaned}.`);
+    } catch {
+      setSbError("Network error while testing Telegram Bot delivery.");
+    } finally {
+      setTestingTelegram(false);
     }
   };
 
@@ -973,6 +1143,21 @@ export function AdminPanelView({
                 className="w-full bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-xs font-mono tabular-nums text-white focus:outline-none focus:border-fuchsia-400"
               />
             </div>
+
+            <div>
+              <label htmlFor="admin-new-tg" className="block text-[11px] font-medium text-slate-300 mb-1">
+                Customer Telegram Chat ID (Optional OTP)
+              </label>
+              <input
+                id="admin-new-tg"
+                type="text"
+                inputMode="numeric"
+                value={newTelegramChatId}
+                onChange={(e) => setNewTelegramChatId(e.target.value)}
+                placeholder="e.g. 123456789 (leave blank for no OTP)"
+                className="w-full bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
+              />
+            </div>
           </div>
 
           <button
@@ -1010,15 +1195,21 @@ export function AdminPanelView({
                 {mergedCustomers.map((w) => {
                   const customVal = creditAmounts[w.email] ?? "";
                   const parsedCustom = Number(customVal);
+                  const authRecord = sbUsers.find((u) => u.email.toLowerCase() === w.email.toLowerCase());
+                  const tgChatId =
+                    authRecord?.telegram_chat_id ?? fallbackChatIds[w.email.toLowerCase()] ?? null;
                   const isResetting = Boolean(w.userId && resettingUserId === w.userId);
+                  const isEditingTelegram = editingTelegramEmail === w.email.toLowerCase();
                   const isConfirmingDelete = Boolean(w.userId && confirmDeleteUserId === w.userId);
-                  const isRowBusy = Boolean(w.userId && busyUserId === w.userId);
+                  const isRowBusy = Boolean(
+                    busyUserId && (busyUserId === w.userId || busyUserId === w.email),
+                  );
 
                   return (
                     <div key={w.email} className="py-3 space-y-2 text-xs">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                             <span className="font-semibold text-white font-mono truncate">{w.email}</span>
                             {w.userId && (
                               <span
@@ -1029,6 +1220,11 @@ export function AdminPanelView({
                                 }`}
                               >
                                 {w.banned ? "Suspended" : "Active"}
+                              </span>
+                            )}
+                            {tgChatId && (
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md border bg-fuchsia-950/60 border-fuchsia-500/40 text-fuchsia-200">
+                                TG OTP: {tgChatId}
                               </span>
                             )}
                           </div>
@@ -1089,6 +1285,29 @@ export function AdminPanelView({
                             </>
                           )}
 
+                          <button
+                            type="button"
+                            title="Set Customer Telegram OTP Chat ID"
+                            aria-label={`Configure Telegram OTP for ${w.email}`}
+                            disabled={isRowBusy}
+                            onClick={() => {
+                              setConfirmDeleteUserId(null);
+                              setResettingUserId(null);
+                              setEditingTelegramValue(tgChatId ?? "");
+                              setEditingTelegramEmail(
+                                isEditingTelegram ? null : w.email.toLowerCase(),
+                              );
+                            }}
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-medium cursor-pointer disabled:opacity-50 ${
+                              tgChatId
+                                ? "bg-fuchsia-950/70 hover:bg-fuchsia-900 text-fuchsia-200 border border-fuchsia-500/40"
+                                : "bg-[#221140] hover:bg-[#301959] text-slate-200"
+                            }`}
+                          >
+                            <Send className="w-3 h-3 shrink-0" />
+                            <span>{tgChatId ? "Edit TG" : "TG OTP"}</span>
+                          </button>
+
                           {sbAdminEnabled && w.userId ? (
                             <>
                               <button
@@ -1098,6 +1317,7 @@ export function AdminPanelView({
                                 disabled={isRowBusy}
                                 onClick={() => {
                                   setConfirmDeleteUserId(null);
+                                  setEditingTelegramEmail(null);
                                   setResetPasswordValue("");
                                   setResettingUserId(isResetting ? null : w.userId!);
                                 }}
@@ -1130,6 +1350,7 @@ export function AdminPanelView({
                                 disabled={isRowBusy}
                                 onClick={() => {
                                   setResettingUserId(null);
+                                  setEditingTelegramEmail(null);
                                   setConfirmDeleteUserId(isConfirmingDelete ? null : w.userId!);
                                 }}
                                 className="p-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 cursor-pointer disabled:opacity-50"
@@ -1149,6 +1370,45 @@ export function AdminPanelView({
                           )}
                         </div>
                       </div>
+
+                      {isEditingTelegram && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1 pl-2 border-l-2 border-fuchsia-500/40">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={editingTelegramValue}
+                            onChange={(e) => setEditingTelegramValue(e.target.value)}
+                            placeholder="Customer Telegram Chat ID (leave blank to disable)"
+                            className="flex-1 min-w-[170px] bg-[#170B2B] border border-fuchsia-500/35 rounded-lg px-2.5 py-1 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
+                          />
+                          <button
+                            type="button"
+                            disabled={testingTelegram || !telegramStatus?.configured || !editingTelegramValue.trim()}
+                            onClick={() => handleTestTelegramChatId(editingTelegramValue)}
+                            className="px-2.5 py-1 rounded-lg bg-[#170B2B] hover:bg-[#221140] border border-fuchsia-500/35 text-slate-200 cursor-pointer disabled:opacity-50"
+                          >
+                            Test
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isRowBusy}
+                            onClick={() => handleSaveUserTelegram(w.userId, w.email, editingTelegramValue)}
+                            className="px-2.5 py-1 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            {isRowBusy ? "Saving..." : editingTelegramValue.trim() ? "Save TG OTP" : "Disable OTP"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingTelegramEmail(null);
+                              setEditingTelegramValue("");
+                            }}
+                            className="px-2 py-1 rounded-lg bg-[#170B2B] hover:bg-[#221140] text-slate-300 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
 
                       {isResetting && w.userId && (
                         <div className="flex flex-wrap items-center gap-2 pt-1 pl-2 border-l-2 border-fuchsia-500/40">
@@ -1287,6 +1547,108 @@ export function AdminPanelView({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Telegram Bot OTP (2FA) Setup & Admin Protection */}
+      <div className="bg-[#0E071B] border border-fuchsia-500/30 rounded-2xl p-4 sm:p-5 space-y-4 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Send className="w-4 h-4 text-fuchsia-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-white">Telegram Bot OTP Verification (2FA)</div>
+              <p className="text-xs text-slate-400">
+                Link a Telegram Chat ID to require a 6-digit Telegram OTP after password sign-in.
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`text-[11px] font-mono px-2.5 py-1 rounded-lg border shrink-0 ${
+              telegramStatus?.configured
+                ? "bg-emerald-950/60 border-emerald-500/35 text-emerald-300"
+                : "bg-amber-950/60 border-amber-500/35 text-amber-200"
+            }`}
+          >
+            {telegramStatus?.configured
+              ? `Bot Active${telegramStatus.botUsername ? ` (${telegramStatus.botUsername})` : ""}`
+              : "TELEGRAM_BOT_TOKEN Missing"}
+          </span>
+        </div>
+
+        {!telegramStatus?.configured && (
+          <div className="bg-[#170B2B] border border-fuchsia-500/20 rounded-xl p-3 text-xs text-slate-300 space-y-1">
+            {telegramStatus?.error ? (
+              <div className="text-amber-300 font-medium">{telegramStatus.error}</div>
+            ) : (
+              <>
+                <div className="font-semibold text-fuchsia-200">Quick Setup (Free):</div>
+                <div>1. Add <span className="font-mono text-white">TELEGRAM_BOT_TOKEN</span> to your Vercel Environment Variables &amp; Redeploy.</div>
+                <div>2. Open your bot in Telegram and press <span className="font-mono text-white">/start</span>.</div>
+                <div>3. Paste your Chat ID (e.g. <span className="font-mono text-white">123456789</span>) below, click Send Test, and Save Admin OTP.</div>
+              </>
+            )}
+          </div>
+        )}
+
+        {(() => {
+          const adminUser = sbUsers.find((u) => u.role === "admin");
+          const targetAdminId = adminUser?.id || telegramStatus?.currentAdminUserId || undefined;
+          const targetAdminEmail =
+            adminUser?.email || telegramStatus?.currentAdminEmail || "atulay@rezzex.top";
+
+          return (
+            <div className="space-y-2.5 pt-2 border-t border-fuchsia-500/15">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                <div className="flex-1 min-w-0 space-y-1">
+                  <label htmlFor="admin-self-tg" className="block text-[11px] font-medium text-slate-300">
+                    Admin Account ({targetAdminEmail}) Telegram Chat ID
+                  </label>
+                  <input
+                    id="admin-self-tg"
+                    type="text"
+                    inputMode="numeric"
+                    value={adminTelegramInput}
+                    onChange={(e) => setAdminTelegramInput(e.target.value)}
+                    placeholder="Enter your Telegram Chat ID (e.g. 123456789)"
+                    className="w-full bg-[#170B2B] border border-fuchsia-500/35 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={testingTelegram || !telegramStatus?.configured || !adminTelegramInput.trim()}
+                    onClick={() => handleTestTelegramChatId(adminTelegramInput)}
+                    className="px-3 py-2 text-xs font-semibold text-slate-200 bg-[#170B2B] hover:bg-[#221140] border border-fuchsia-500/35 rounded-xl cursor-pointer disabled:opacity-50"
+                  >
+                    {testingTelegram ? "Sending..." : "Send Test"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingAdminTelegram}
+                    onClick={() =>
+                      handleSaveUserTelegram(targetAdminId, targetAdminEmail, adminTelegramInput, true)
+                    }
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-fuchsia-600 hover:bg-fuchsia-500 rounded-xl cursor-pointer disabled:opacity-50"
+                  >
+                    {savingAdminTelegram
+                      ? "Saving..."
+                      : adminTelegramInput.trim()
+                        ? "Save Admin OTP"
+                        : "Disable Admin OTP"}
+                  </button>
+                </div>
+              </div>
+
+              {!sbAdminEnabled && (
+                <p className="text-[11px] text-slate-400">
+                  Preview session mode: saves for the active server session here. On Vercel (where{" "}
+                  <span className="font-mono text-slate-300">SUPABASE_SERVICE_ROLE_KEY</span> is set), it persists permanently.
+                </p>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {backendAvailable && (
