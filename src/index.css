@@ -7,15 +7,30 @@
 }
 
 @layer base {
-  html {
+  html, body {
     font-family: var(--font-sans);
     background-color: #06030c;
     color: #ffffff;
+    overflow-x: hidden;
+    max-width: 100%;
+    touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  #root {
+    overflow-x: hidden;
+    max-width: 100%;
   }
 
   h1, h2, h3, h4 {
     font-family: var(--font-display);
     text-wrap: balance;
+  }
+
+  @media (max-width: 767px) {
+    input, select, textarea {
+      font-size: 16px !important;
+    }
   }
 }
 

@@ -263,27 +263,27 @@ export default function App() {
         ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#06030C] text-white">
+    <div className="min-h-screen w-full flex flex-col bg-[#06030C] text-white overflow-x-hidden">
       {/* Three-Zone Top Bar in Purple Obsidian-Fuchsia */}
-      <header className="bg-[#0B0516] border-b border-fuchsia-500/30 sticky top-0 z-30">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
+      <header className="bg-[#0B0516] border-b border-fuchsia-500/30 sticky top-0 z-30 w-full">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-6">
           <a
             href="#generator"
             onClick={(e) => {
               e.preventDefault();
               setActiveTab("generator");
             }}
-            className="inline-flex items-center gap-3 whitespace-nowrap shrink-0 cursor-pointer min-w-0"
+            className="inline-flex items-center gap-2 sm:gap-3 cursor-pointer min-w-0 flex-1 md:flex-none"
           >
-            <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-fuchsia-500 to-pink-600 flex items-center justify-center shadow-sm shrink-0">
+            <span className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-fuchsia-500 to-pink-600 flex items-center justify-center shadow-sm shrink-0">
               <Crown className="w-4 h-4 text-white" />
             </span>
-            <span className="font-display text-sm sm:text-base font-bold tracking-tight text-white truncate">
+            <span className="font-display text-xs sm:text-base font-bold tracking-tight text-white truncate">
               REZZEXLICENCEDASHBOARD
             </span>
           </a>
 
-          <nav aria-label="Dashboard sections" className="hidden md:flex items-center gap-6">
+          <nav aria-label="Dashboard sections" className="hidden md:flex items-center gap-6 shrink-0">
             {navItems.map((item) => {
               const isActive = activeTab === item.id;
               return (
@@ -303,10 +303,10 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <div
               title={`Signed in as ${user.username}`}
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#09150A] border border-[#00FF38]/55 text-xs font-mono tabular-nums font-semibold text-[#00FF38] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-full bg-[#09150A] border border-[#00FF38]/55 text-[11px] sm:text-xs font-mono tabular-nums font-semibold text-[#00FF38] whitespace-nowrap shrink-0"
             >
               <Wallet className="w-3.5 h-3.5 shrink-0" />
               <span>${user.balance.toFixed(2)} USDT</span>
@@ -317,7 +317,7 @@ export default function App() {
               onClick={() => syncStoreData(true)}
               disabled={loadingSync}
               aria-label="Sync Catalog"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#170B2B] border border-fuchsia-500/35 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white bg-[#170B2B] border border-fuchsia-500/35 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingSync ? "animate-spin" : ""}`} />
               <span className="hidden sm:inline">Sync</span>
@@ -327,7 +327,7 @@ export default function App() {
               type="button"
               onClick={handleSignOut}
               aria-label="Sign Out"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-200 bg-[#170B2B] border border-fuchsia-500/25 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-200 bg-[#170B2B] border border-fuchsia-500/25 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Sign Out</span>
@@ -337,9 +337,9 @@ export default function App() {
 
         <nav
           aria-label="Mobile sections"
-          className="md:hidden border-t border-fuchsia-500/20 px-4 py-2 flex items-center justify-between gap-4"
+          className="md:hidden border-t border-fuchsia-500/20 px-3 py-2 flex items-center justify-between gap-2 min-w-0"
         >
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-4 min-w-0 overflow-x-auto">
             {navItems.map((item) => {
               const isActive = activeTab === item.id;
               return (
@@ -356,11 +356,13 @@ export default function App() {
               );
             })}
           </div>
-          <span className="text-[11px] font-mono text-slate-400 truncate">{user.username}</span>
+          <span className="text-[11px] font-mono text-slate-400 truncate max-w-[100px] shrink-0">
+            {user.username}
+          </span>
         </nav>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8">
+      <main className="flex-1 max-w-6xl w-full min-w-0 mx-auto px-3 sm:px-6 py-6 sm:py-8">
         {activeTab === "generator" && (
           <KeyGeneratorView
             loadingCatalog={loadingSync}

@@ -771,11 +771,11 @@ export function AdminPanelView({
     sbWalletsReady || sbAdminEnabled ? mergedCustomers.length : (overview?.customers.length ?? 0);
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <Shield className="w-5 h-5 text-fuchsia-400" />
-          <div>
+    <div className="space-y-6 min-w-0 w-full">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Shield className="w-5 h-5 text-fuchsia-400 shrink-0" />
+          <div className="min-w-0">
             <h2 className="font-display text-xl font-bold text-white">Admin Panel</h2>
             <p className="text-xs text-slate-400">
               Manage customer accounts, USDT wallets, 4x rates, and API catalog visibility
@@ -814,11 +814,11 @@ export function AdminPanelView({
 
       {/* One-time Supabase SQL setup card if public.wallets table doesn't exist yet */}
       {sbNeedsSetup && (
-        <div className="bg-[#120824] border border-fuchsia-500/45 rounded-2xl p-5 space-y-3">
+        <div className="bg-[#120824] border border-fuchsia-500/45 rounded-2xl p-4 sm:p-5 space-y-3 min-w-0">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
               <Database className="w-4 h-4 text-fuchsia-400 shrink-0" />
-              <div>
+              <div className="min-w-0">
                 <h3 className="text-sm font-semibold text-white">
                   Enable Persistent Supabase Customer Wallets (One-Time Setup)
                 </h3>
@@ -845,7 +845,7 @@ export function AdminPanelView({
               </button>
             </div>
           </div>
-          <pre className="bg-black/70 border border-fuchsia-500/20 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-x-auto">
+          <pre className="max-w-full bg-black/70 border border-fuchsia-500/20 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-x-auto">
             {WALLETS_SETUP_SQL}
           </pre>
         </div>
@@ -890,10 +890,10 @@ export function AdminPanelView({
       </div>
 
       {/* Create Customer Account / Add USDT Balance + Manage Customer Accounts & Wallets */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
         <form
           onSubmit={handleSaveWalletOrCustomer}
-          className="lg:col-span-5 bg-[#0E071B] border border-fuchsia-500/30 rounded-2xl p-5 space-y-3"
+          className="lg:col-span-5 min-w-0 bg-[#0E071B] border border-fuchsia-500/30 rounded-2xl p-4 sm:p-5 space-y-3"
         >
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <UserPlus className="w-4 h-4 text-fuchsia-400" />
@@ -992,7 +992,7 @@ export function AdminPanelView({
           </button>
         </form>
 
-        <div className="lg:col-span-7 bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-5 space-y-3">
+        <div className="lg:col-span-7 min-w-0 bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-sm font-semibold text-white">Customer Accounts & Wallets (USDT)</span>
             <span className="text-xs font-mono tabular-nums text-slate-400">
@@ -1151,14 +1151,14 @@ export function AdminPanelView({
                       </div>
 
                       {isResetting && w.userId && (
-                        <div className="flex items-center gap-2 pt-1 pl-2 border-l-2 border-fuchsia-500/40">
+                        <div className="flex flex-wrap items-center gap-2 pt-1 pl-2 border-l-2 border-fuchsia-500/40">
                           <input
                             type="text"
                             minLength={6}
                             value={resetPasswordValue}
                             onChange={(e) => setResetPasswordValue(e.target.value)}
                             placeholder="New password (min 6 chars)"
-                            className="flex-1 bg-[#170B2B] border border-fuchsia-500/35 rounded-lg px-2.5 py-1 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
+                            className="flex-1 min-w-[160px] bg-[#170B2B] border border-fuchsia-500/35 rounded-lg px-2.5 py-1 text-xs font-mono text-white focus:outline-none focus:border-fuchsia-400"
                           />
                           <button
                             type="button"
@@ -1182,8 +1182,8 @@ export function AdminPanelView({
                       )}
 
                       {isConfirmingDelete && w.userId && (
-                        <div className="flex items-center justify-between gap-2 pt-1 pl-2 border-l-2 border-red-500/50 text-[11px]">
-                          <span className="text-red-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pl-2 border-l-2 border-red-500/50 text-[11px]">
+                          <span className="text-red-200 break-all">
                             Permanently delete login &amp; wallet for {w.email}?
                           </span>
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -1405,9 +1405,9 @@ export function AdminPanelView({
           </div>
 
           {/* API Product Visibility */}
-          <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-5 space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <div>
+          <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 sm:p-5 space-y-3 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
                 <div className="text-sm font-semibold text-white">API Product Visibility</div>
                 <p className="text-xs text-slate-400">
                   TEST products from the API are removed automatically. Hide or restore any panel below.
@@ -1434,7 +1434,7 @@ export function AdminPanelView({
                           (PID {item.pid} · {item.system})
                         </span>
                       </div>
-                      <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
+                      <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5 break-words">
                         Base: {item.base_usdt_range} USDT → Storefront ({overview.rateMultiplier}x):{" "}
                         <span className="text-emerald-400">{item.customer_usdt_range} USDT</span>
                         {item.hidden ? " · Removed from storefront" : ""}
@@ -1445,7 +1445,7 @@ export function AdminPanelView({
                       type="button"
                       disabled={togglingProductId === item.pid}
                       onClick={() => handleToggleProductVisibility(item)}
-                      className={`px-3 py-1.5 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 cursor-pointer ${
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 self-start sm:self-center cursor-pointer ${
                         item.hidden
                           ? "bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/35"
                           : "bg-red-950/60 hover:bg-red-900 text-red-200 border border-red-500/35"
@@ -1464,7 +1464,7 @@ export function AdminPanelView({
           </div>
 
           {/* Master Order Ledger */}
-          <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-5 space-y-3">
+          <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 sm:p-5 space-y-3 min-w-0">
             <div className="text-sm font-semibold text-white">All Issued Keys (Session)</div>
             {!overview || overview.orders.length === 0 ? (
               <p className="text-xs text-slate-400">No keys generated in this session yet.</p>
@@ -1475,10 +1475,10 @@ export function AdminPanelView({
                   return (
                     <div
                       key={ord.id}
-                      className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0"
                     >
-                      <div>
-                        <div className="font-semibold text-white">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white break-words">
                           #{ord.order_id} · {ord.owner_username} · {ord.product_name} ({ord.duration} ×{" "}
                           {ord.quantity}) ·{" "}
                           <span className="text-emerald-400 font-mono tabular-nums">

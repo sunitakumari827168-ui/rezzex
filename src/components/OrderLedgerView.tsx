@@ -31,9 +31,9 @@ export function OrderLedgerView({ orders, onBrowseGenerator }: OrderLedgerViewPr
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0 w-full">
       <div className="flex items-center justify-between gap-4">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-lg font-semibold text-white">My Generated Keys</h2>
           <p className="text-sm text-slate-400 mt-0.5">
             License keys issued to your account during this session
@@ -45,7 +45,7 @@ export function OrderLedgerView({ orders, onBrowseGenerator }: OrderLedgerViewPr
       </div>
 
       {orders.length === 0 ? (
-        <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-12 text-center space-y-3">
+        <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-8 sm:p-12 text-center space-y-3">
           <div className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-fuchsia-500/15 text-fuchsia-400">
             <KeyRound className="w-5 h-5" />
           </div>
@@ -62,8 +62,8 @@ export function OrderLedgerView({ orders, onBrowseGenerator }: OrderLedgerViewPr
           </button>
         </div>
       ) : (
-        <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl overflow-hidden">
-          <div className="overflow-x-auto">
+        <div className="bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl overflow-hidden w-full min-w-0">
+          <div className="overflow-x-auto w-full">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-fuchsia-500/20 bg-[#140A26] text-xs font-semibold text-slate-300">

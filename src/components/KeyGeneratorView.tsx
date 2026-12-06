@@ -204,9 +204,9 @@ export function KeyGeneratorView({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start min-w-0 w-full">
       {/* Left: Key Generator Card */}
-      <section className="lg:col-span-6 bg-[#0E071B] border border-fuchsia-500/35 rounded-2xl p-6 sm:p-8 space-y-6">
+      <section className="lg:col-span-6 min-w-0 w-full bg-[#0E071B] border border-fuchsia-500/35 rounded-2xl p-4 sm:p-8 space-y-6">
         <div className="text-center space-y-1">
           <h2 className="font-display text-2xl font-bold text-fuchsia-300 tracking-tight">
             Key Generator
@@ -333,7 +333,7 @@ export function KeyGeneratorView({
                   onChange={(e) =>
                     setQuantity(Math.max(1, Math.min(maxAllowedQty, Number(e.target.value) || 1)))
                   }
-                  className="flex-1 h-12 text-center font-mono tabular-nums text-base font-semibold bg-[#170B2B] border border-fuchsia-500/35 rounded-xl text-white focus:outline-none focus:border-fuchsia-400"
+                  className="flex-1 min-w-0 h-12 text-center font-mono tabular-nums text-base font-semibold bg-[#170B2B] border border-fuchsia-500/35 rounded-xl text-white focus:outline-none focus:border-fuchsia-400"
                 />
                 <button
                   type="button"
@@ -420,7 +420,7 @@ export function KeyGeneratorView({
       </section>
 
       {/* Right Column: Instant Key Delivery Output */}
-      <aside className="lg:col-span-6 bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-6 space-y-4">
+      <aside className="lg:col-span-6 min-w-0 w-full bg-[#0E071B] border border-fuchsia-500/25 rounded-2xl p-4 sm:p-6 space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-semibold text-white">Delivered License Keys</h3>
@@ -440,7 +440,7 @@ export function KeyGeneratorView({
           </div>
         ) : (
           <div className="space-y-4">
-            <div className="flex items-center justify-between text-xs text-slate-300 border-b border-fuchsia-500/20 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 border-b border-fuchsia-500/20 pb-3">
               <div>
                 <span className="font-semibold text-white">{latestOrder.product_name}</span>
                 <span className="mx-1.5 text-slate-500">·</span>

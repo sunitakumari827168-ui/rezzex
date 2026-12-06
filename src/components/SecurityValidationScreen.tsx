@@ -105,7 +105,7 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
           : "Loading login portal...";
 
     return (
-      <div className="min-h-screen bg-black text-white flex flex-col items-center justify-center px-4 py-10">
+      <div className="min-h-screen w-full overflow-x-hidden bg-black text-white flex flex-col items-center justify-center px-4 py-10">
         <div className="w-full max-w-md space-y-6">
           <div className="flex flex-col items-center gap-1">
             <span className="text-[11px] font-mono tracking-widest text-neutral-400">
@@ -155,10 +155,10 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
 
   // Stage 2: Supabase Sign In (NO Create Account option)
   return (
-    <div className="min-h-screen bg-[#06030C] text-white flex flex-col items-center justify-center px-4 py-10">
+    <div className="min-h-screen w-full overflow-x-hidden bg-[#06030C] text-white flex flex-col items-center justify-center px-4 py-10">
       <div className="w-full max-w-md space-y-6">
         <div className="text-center space-y-1.5">
-          <h1 className="font-display font-bold tracking-tight text-2xl sm:text-3xl text-white select-none">
+          <h1 className="font-display font-bold tracking-tight text-xl sm:text-3xl text-white select-none break-words">
             REZZEXLICENCEDASHBOARD
           </h1>
           <p className="text-xs text-slate-400">
