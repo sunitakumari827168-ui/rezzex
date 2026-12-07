@@ -43,8 +43,11 @@ interface AuthenticatedRequest extends Request {
     balance?: number;
     email?: string;
     token?: string;
+    sessionExpiresAt?: number | null;
   };
 }
+
+const LOGIN_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 const customers = new Map<string, CustomerRecord>();
 const orderLedger: DeliveredOrder[] = [];
@@ -140,13 +143,13 @@ function createSessionToken(username: string, role: "customer" | "admin"): strin
     sub: username,
     role,
     jti: crypto.randomUUID(),
-    exp: Date.now() + 1000 * 60 * 60 * 12,
+    exp: Date.now() + LOGIN_SESSION_TTL_MS,
   });
 }
 
 function verifySessionToken(
   token: string,
-): { username: string; role: "customer" | "admin"; jti: string } | null {
+): { username: string; role: "customer" | "admin"; jti: string; sessionExpiresAt: number } | null {
   const parsed = verifySignedPayload<{
     typ?: unknown;
     sub?: unknown;
@@ -167,7 +170,7 @@ function verifySessionToken(
   ) {
     return null;
   }
-  return { username: parsed.sub, role: parsed.role, jti: parsed.jti };
+  return { username: parsed.sub, role: parsed.role, jti: parsed.jti, sessionExpiresAt: parsed.exp };
 }
 
 function extractBearerToken(req: Request): string {
@@ -297,6 +300,47 @@ interface EncryptedOtpChallengePayload {
 const inMemoryOtpState = new Map<string, { attempts: number; consumed: boolean }>();
 const fallbackTelegramChatIds = new Map<string, string>();
 const consumedMathCaptchaIds = new Set<string>();
+const inMemoryLoginSessionExpiries = new Map<string, number>();
+
+function decodeJwtIssuedAtMs(jwt: string): number | null {
+  const parts = jwt.split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as {
+      iat?: unknown;
+    };
+    return typeof payload.iat === "number" && Number.isFinite(payload.iat)
+      ? payload.iat * 1000
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function stampLoginSessionExpiry(
+  userId: string,
+  supabaseUrl: string,
+  serviceKey: string,
+  existingAppMeta: Record<string, unknown>,
+  extraAppMeta: Record<string, unknown> = {},
+): Promise<number> {
+  const expiresAt = Date.now() + LOGIN_SESSION_TTL_MS;
+  inMemoryLoginSessionExpiries.set(userId, expiresAt);
+  if (supabaseUrl && serviceKey) {
+    await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+      method: "PUT",
+      headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        app_metadata: {
+          ...existingAppMeta,
+          ...extraAppMeta,
+          login_session_expires_at: expiresAt,
+        },
+      }),
+    }).catch(() => null);
+  }
+  return expiresAt;
+}
 
 function getCloudflareTurnstileConfig(): { siteKey: string; secretKey: string } {
   const siteKey = (
@@ -590,16 +634,25 @@ async function deductServerSupabaseWallet(
   }
 }
 
-async function verifySupabaseJwt(token: string): Promise<{
-  username: string;
-  role: "customer" | "admin";
-  jti: string;
-  balance?: number;
-  email?: string;
-  token?: string;
-} | null> {
+type ResolvedSessionResult =
+  | {
+      status: "ok";
+      user: {
+        username: string;
+        role: "customer" | "admin";
+        jti: string;
+        balance?: number;
+        email?: string;
+        token?: string;
+        sessionExpiresAt?: number | null;
+      };
+    }
+  | { status: "expired" }
+  | { status: "invalid" };
+
+async function verifySupabaseJwt(token: string): Promise<ResolvedSessionResult> {
   const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-  if (!supabaseUrl || !supabaseAnonKey || !token) return null;
+  if (!supabaseUrl || !supabaseAnonKey || !token) return { status: "invalid" };
 
   try {
     const res = await fetch(`${supabaseUrl.replace(/\/+$/, "")}/auth/v1/user`, {
@@ -608,15 +661,41 @@ async function verifySupabaseJwt(token: string): Promise<{
         apikey: supabaseAnonKey,
       },
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { status: "invalid" };
 
     const sbUser = (await res.json()) as {
       id?: string;
       email?: string;
       user_metadata?: { username?: unknown; role?: unknown; balance?: unknown };
-      app_metadata?: { role?: unknown };
+      app_metadata?: { role?: unknown; login_session_expires_at?: unknown };
     };
-    if (!sbUser?.id) return null;
+    if (!sbUser?.id) return { status: "invalid" };
+
+    const hasServiceKey = Boolean(getSupabaseServiceRoleKey());
+    const metaExp =
+      typeof sbUser.app_metadata?.login_session_expires_at === "number" &&
+      Number.isFinite(sbUser.app_metadata.login_session_expires_at)
+        ? sbUser.app_metadata.login_session_expires_at
+        : null;
+    const memExp = inMemoryLoginSessionExpiries.get(sbUser.id) ?? null;
+    const iatMs = decodeJwtIssuedAtMs(token);
+    const sessionExpiresAt = hasServiceKey
+      ? metaExp !== null
+        ? metaExp
+        : memExp !== null
+          ? memExp
+          : iatMs !== null
+            ? iatMs + LOGIN_SESSION_TTL_MS
+            : null
+      : memExp !== null
+        ? memExp
+        : iatMs !== null
+          ? iatMs + LOGIN_SESSION_TTL_MS
+          : null;
+
+    if (sessionExpiresAt !== null && Date.now() >= sessionExpiresAt) {
+      return { status: "expired" };
+    }
 
     const metaName =
       typeof sbUser.user_metadata?.username === "string"
@@ -637,29 +716,41 @@ async function verifySupabaseJwt(token: string): Promise<{
         : null;
 
     return {
-      username,
-      role: isAdmin ? "admin" : "customer",
-      jti: `sb:${sbUser.id}`,
-      balance: walletBalance ?? metaBalance,
-      email: sbUser.email,
-      token,
+      status: "ok",
+      user: {
+        username,
+        role: isAdmin ? "admin" : "customer",
+        jti: `sb:${sbUser.id}`,
+        balance: walletBalance ?? metaBalance,
+        email: sbUser.email,
+        token,
+        sessionExpiresAt,
+      },
     };
   } catch {
-    return null;
+    return { status: "invalid" };
   }
 }
 
-async function resolveSession(token: string) {
-  if (!token) return null;
+async function resolveSession(token: string): Promise<ResolvedSessionResult> {
+  if (!token) return { status: "invalid" };
   const local = verifySessionToken(token);
-  if (local) return local;
+  if (local) return { status: "ok", user: local };
   return verifySupabaseJwt(token);
 }
 
 async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const token = extractBearerToken(req);
-  const session = await resolveSession(token);
-  if (!session) {
+  const resolved = await resolveSession(token);
+  if (resolved.status !== "ok") {
+    if (resolved.status === "expired") {
+      res.status(401).json({
+        status: "error",
+        code: "SESSION_EXPIRED",
+        message: "Your 5-minute login session has expired. Please sign in again.",
+      });
+      return;
+    }
     const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
     const missingEnv = !supabaseUrl || !supabaseAnonKey;
     res.status(401).json({
@@ -671,14 +762,22 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     });
     return;
   }
-  req.sessionUser = session;
+  req.sessionUser = resolved.user;
   next();
 }
 
 async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const token = extractBearerToken(req);
-  const session = await resolveSession(token);
-  if (!session) {
+  const resolved = await resolveSession(token);
+  if (resolved.status !== "ok") {
+    if (resolved.status === "expired") {
+      res.status(401).json({
+        status: "error",
+        code: "SESSION_EXPIRED",
+        message: "Your 5-minute login session has expired. Please sign in again.",
+      });
+      return;
+    }
     const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
     const missingEnv = !supabaseUrl || !supabaseAnonKey;
     res.status(401).json({
@@ -690,7 +789,7 @@ async function requireAdmin(req: AuthenticatedRequest, res: Response, next: Next
     });
     return;
   }
-  if (session.role !== "admin") {
+  if (resolved.user.role !== "admin") {
     res.status(403).json({
       status: "error",
       code: "FORBIDDEN",
@@ -698,7 +797,7 @@ async function requireAdmin(req: AuthenticatedRequest, res: Response, next: Next
     });
     return;
   }
-  req.sessionUser = session;
+  req.sessionUser = resolved.user;
   next();
 }
 
@@ -1267,9 +1366,16 @@ export function createApiApp(): express.Express {
         (isAdminAccount && getTelegramBotToken() ? getAdminEnvTelegramChatId() : "");
 
       if (!telegramChatId) {
+        const sessionExpiresAt = await stampLoginSessionExpiry(
+          userId,
+          supabaseUrl,
+          serviceKey,
+          freshAppMeta,
+        );
         res.json({
           status: "success",
           otpRequired: false,
+          sessionExpiresAt,
           session: {
             access_token: tokenData.access_token,
             refresh_token: tokenData.refresh_token,
@@ -1502,23 +1608,19 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    // Valid OTP — burn single-use state and return authenticated session
+    // Valid OTP — burn single-use state, stamp 5-minute login window, and return authenticated session
     inMemoryOtpState.set(payload.jti, { attempts: 0, consumed: true });
-    if (supabaseUrl && serviceKey && appMeta) {
-      await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
-        method: "PUT",
-        headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-        body: JSON.stringify({
-          app_metadata: {
-            ...appMeta,
-            telegram_otp_pending: null,
-          },
-        }),
-      }).catch(() => null);
-    }
+    const sessionExpiresAt = await stampLoginSessionExpiry(
+      payload.userId,
+      supabaseUrl,
+      serviceKey,
+      appMeta ?? {},
+      { telegram_otp_pending: null },
+    );
 
     res.json({
       status: "success",
+      sessionExpiresAt,
       session: payload.session,
     });
   });
@@ -1631,11 +1733,38 @@ export function createApiApp(): express.Express {
   });
 
   // Sign Out
-  app.post("/api/auth/logout", (req: Request, res: Response) => {
+  app.post("/api/auth/logout", async (req: Request, res: Response) => {
     const token = extractBearerToken(req);
-    const session = token ? verifySessionToken(token) : null;
-    if (session) {
-      revokedTokenIds.add(session.jti);
+    const localSession = token ? verifySessionToken(token) : null;
+    if (localSession) {
+      revokedTokenIds.add(localSession.jti);
+    }
+    if (token && !localSession) {
+      const resolved = await verifySupabaseJwt(token);
+      if (resolved.status === "ok" && resolved.user.jti.startsWith("sb:")) {
+        const userId = resolved.user.jti.slice(3);
+        inMemoryLoginSessionExpiries.set(userId, 0);
+        const { supabaseUrl } = getSupabaseServerConfig();
+        const serviceKey = getSupabaseServiceRoleKey();
+        if (supabaseUrl && serviceKey) {
+          const userRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+            headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
+          }).catch(() => null);
+          const userObj = userRes?.ok
+            ? ((await userRes.json().catch(() => null)) as RawSupabaseAdminUser | null)
+            : null;
+          await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
+            method: "PUT",
+            headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              app_metadata: {
+                ...(userObj?.app_metadata ?? {}),
+                login_session_expires_at: 0,
+              },
+            }),
+          }).catch(() => null);
+        }
+      }
     }
     res.json({ status: "success" });
   });
@@ -1648,6 +1777,7 @@ export function createApiApp(): express.Express {
       const inrBal = bal.status === "success" && typeof bal.balance === "number" ? bal.balance : 0;
       res.json({
         status: "success",
+        sessionExpiresAt: session.sessionExpiresAt ?? null,
         user: {
           username: session.username,
           role: "admin",
@@ -1662,6 +1792,7 @@ export function createApiApp(): express.Express {
       if (session.jti.startsWith("sb:")) {
         res.json({
           status: "success",
+          sessionExpiresAt: session.sessionExpiresAt ?? null,
           user: {
             username: session.username,
             role: "customer",
@@ -1675,6 +1806,7 @@ export function createApiApp(): express.Express {
     }
     res.json({
       status: "success",
+      sessionExpiresAt: session.sessionExpiresAt ?? null,
       user: {
         username: customer.username,
         role: "customer",

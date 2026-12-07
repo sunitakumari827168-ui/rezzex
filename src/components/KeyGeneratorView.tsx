@@ -31,7 +31,7 @@ interface KeyGeneratorViewProps {
   user: AuthUser;
   onRefreshCatalog: () => void;
   onOrderCompleted: (order: DeliveredOrder, updatedBalance?: number) => void;
-  onUnauthorized: () => void;
+  onUnauthorized: (reason?: string) => void;
 }
 
 export function KeyGeneratorView({
@@ -148,6 +148,11 @@ export function KeyGeneratorView({
       });
 
       if (res.status === 401) {
+        const errBody = (await res.json().catch(() => null)) as { code?: string; message?: string } | null;
+        if (errBody?.code === "SESSION_EXPIRED") {
+          onUnauthorized(errBody.message ?? "Your 5-minute login session has expired. Please sign in again.");
+          return;
+        }
         const client = await ensureSupabaseClient();
         if (client) {
           const { error: sbErr } = await client.auth.getUser();
@@ -156,7 +161,6 @@ export function KeyGeneratorView({
             return;
           }
         }
-        const errBody = await res.json().catch(() => null) as { message?: string } | null;
         setGenerateError(errBody?.message ?? "Backend could not verify this session.");
         return;
       }

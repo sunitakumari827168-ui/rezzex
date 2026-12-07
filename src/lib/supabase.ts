@@ -111,7 +111,7 @@ function buildClient(url: string, anonKey: string): SupabaseClient {
     },
     auth: {
       persistSession: true,
-      autoRefreshToken: true,
+      autoRefreshToken: false,
       detectSessionInUrl: true,
     },
   });
@@ -148,6 +148,20 @@ export function resolveLoginEmail(identifier: string): string {
   if (!cleaned) return "";
   if (cleaned.includes("@")) return cleaned.toLowerCase();
   return `${cleaned.toLowerCase()}@${authDomain}`;
+}
+
+export function getJwtIssuedAtMs(token?: string | null): number | null {
+  if (!token) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+    const json = JSON.parse(atob(b64 + pad)) as { iat?: unknown };
+    return typeof json.iat === "number" && Number.isFinite(json.iat) ? json.iat * 1000 : null;
+  } catch {
+    return null;
+  }
 }
 
 export function mapSupabaseSessionToUser(session: Session): AuthUser {

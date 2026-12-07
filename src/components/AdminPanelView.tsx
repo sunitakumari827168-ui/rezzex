@@ -30,7 +30,7 @@ import type {
 
 interface AdminPanelViewProps {
   authToken: string;
-  onUnauthorized: () => void;
+  onUnauthorized: (reason?: string) => void;
   onCatalogChanged: () => void;
 }
 
@@ -252,6 +252,10 @@ export function AdminPanelView({
       });
       const data = await parseJsonSafe<AdminOverviewResponse>(res);
       if (res.status === 401 || res.status === 403) {
+        if (res.status === 401 && (data as { code?: string } | null)?.code === "SESSION_EXPIRED") {
+          onUnauthorized(data?.message ?? "Your 5-minute login session has expired. Please sign in again.");
+          return;
+        }
         const client = await ensureSupabaseClient();
         if (client) {
           const { error: sbErr } = await client.auth.getUser();

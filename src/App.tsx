@@ -8,6 +8,7 @@ import { SecurityValidationScreen } from "./components/SecurityValidationScreen"
 import {
   ensureSupabaseClient,
   fetchSupabaseWalletBalance,
+  getJwtIssuedAtMs,
   mapSupabaseSessionToUser,
   supabase,
 } from "./lib/supabase";
@@ -19,6 +20,9 @@ import type {
 } from "./types/reseller";
 
 type ActiveTab = "generator" | "orders" | "admin";
+
+const LOGIN_SESSION_TTL_MS = 5 * 60 * 1000;
+const SESSION_EXPIRED_NOTICE = "Your 5-minute login session has expired. Please sign in again.";
 
 async function parseJsonSafe<T>(res: Response): Promise<T | null> {
   const raw = await res.text();
@@ -33,6 +37,8 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [checkingSession, setCheckingSession] = useState<boolean>(true);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("generator");
@@ -44,35 +50,84 @@ export default function App() {
 
   const authToken = session?.access_token ?? null;
 
-  const applyAuthenticatedSession = useCallback((nextSession: Session) => {
-    const mappedUser = mapSupabaseSessionToUser(nextSession);
-    setSession(nextSession);
-    setUser(mappedUser);
-    setActiveTab((prev) => {
-      if (prev === "admin" && mappedUser.role !== "admin") return "generator";
-      return mappedUser.role === "admin" && prev === "generator" ? "admin" : prev;
-    });
-    if (supabase && nextSession.user.email) {
-      fetchSupabaseWalletBalance(supabase, nextSession.user.email).then((sbBal) => {
-        if (typeof sbBal === "number") {
-          setUser((prev) =>
-            prev && prev.role === "customer" ? { ...prev, balance: sbBal } : prev,
-          );
-        }
-      });
-    }
-  }, []);
-
   const clearSession = useCallback(() => {
     setSession(null);
     setUser(null);
+    setSessionExpiresAt(null);
     setProducts([]);
     setOrders([]);
     setCatalogError(null);
     setActiveTab("generator");
   }, []);
 
-  // Hydrate and subscribe to active Supabase session
+  const expireSession = useCallback(
+    async (notice?: string) => {
+      const tokenSnapshot = session?.access_token ?? null;
+      if (tokenSnapshot) {
+        fetch("/api/auth/logout", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${tokenSnapshot}` },
+        }).catch(() => null);
+      }
+      const client = supabase ?? (await ensureSupabaseClient());
+      if (client) {
+        try {
+          await client.auth.signOut();
+        } catch {
+          // Ignore network errors on sign out
+        }
+      }
+      setSessionNotice(notice ?? SESSION_EXPIRED_NOTICE);
+      clearSession();
+    },
+    [clearSession, session?.access_token],
+  );
+
+  const resolveClientSessionExpiry = useCallback(
+    (nextSession: Session, explicitExpiresAt?: number | null): number => {
+      if (typeof explicitExpiresAt === "number" && Number.isFinite(explicitExpiresAt)) {
+        return explicitExpiresAt;
+      }
+      const metaExp = nextSession.user.app_metadata?.login_session_expires_at;
+      if (typeof metaExp === "number" && Number.isFinite(metaExp)) {
+        return metaExp;
+      }
+      const iatMs = getJwtIssuedAtMs(nextSession.access_token);
+      return (iatMs ?? Date.now()) + LOGIN_SESSION_TTL_MS;
+    },
+    [],
+  );
+
+  const applyAuthenticatedSession = useCallback(
+    (nextSession: Session, explicitExpiresAt?: number | null) => {
+      const expiresAt = resolveClientSessionExpiry(nextSession, explicitExpiresAt);
+      if (Date.now() >= expiresAt) {
+        expireSession(SESSION_EXPIRED_NOTICE);
+        return;
+      }
+      const mappedUser = mapSupabaseSessionToUser(nextSession);
+      setSessionNotice(null);
+      setSessionExpiresAt(expiresAt);
+      setSession(nextSession);
+      setUser(mappedUser);
+      setActiveTab((prev) => {
+        if (prev === "admin" && mappedUser.role !== "admin") return "generator";
+        return mappedUser.role === "admin" && prev === "generator" ? "admin" : prev;
+      });
+      if (supabase && nextSession.user.email) {
+        fetchSupabaseWalletBalance(supabase, nextSession.user.email).then((sbBal) => {
+          if (typeof sbBal === "number") {
+            setUser((prev) =>
+              prev && prev.role === "customer" ? { ...prev, balance: sbBal } : prev,
+            );
+          }
+        });
+      }
+    },
+    [expireSession, resolveClientSessionExpiry],
+  );
+
+  // Hydrate and subscribe to active Supabase session (verifying 5-minute window on boot)
   useEffect(() => {
     let mounted = true;
     let unsubscribe: (() => void) | undefined;
@@ -85,13 +140,47 @@ export default function App() {
         const { data } = await client.auth.getSession();
         if (!mounted) return;
         if (data.session) {
-          applyAuthenticatedSession(data.session);
+          let bootExpiresAt = resolveClientSessionExpiry(data.session);
+          let bootValid = Date.now() < bootExpiresAt;
+
+          if (bootValid) {
+            try {
+              const meRes = await fetch("/api/store/me", {
+                headers: { Authorization: `Bearer ${data.session.access_token}` },
+              });
+              if (meRes.status === 401) {
+                bootValid = false;
+              } else if (meRes.ok) {
+                const meJson = await parseJsonSafe<{ sessionExpiresAt?: number | null }>(meRes);
+                if (typeof meJson?.sessionExpiresAt === "number") {
+                  bootExpiresAt = meJson.sessionExpiresAt;
+                  bootValid = Date.now() < bootExpiresAt;
+                }
+              }
+            } catch {
+              // Keep local expiry check if network is briefly unavailable
+            }
+          }
+
+          if (!mounted) return;
+          if (!bootValid) {
+            await client.auth.signOut().catch(() => null);
+            setSessionNotice(SESSION_EXPIRED_NOTICE);
+            clearSession();
+          } else {
+            applyAuthenticatedSession(data.session, bootExpiresAt);
+          }
         }
 
         const { data: authListener } = client.auth.onAuthStateChange((event, nextSession) => {
           if (!mounted) return;
           if (event === "SIGNED_OUT" || !nextSession) {
             clearSession();
+            return;
+          }
+          if (event === "TOKEN_REFRESHED") {
+            // Preserve existing 5-minute window; do not extend expiry on token refresh
+            setSession(nextSession);
             return;
           }
           const mapped = mapSupabaseSessionToUser(nextSession);
@@ -120,7 +209,42 @@ export default function App() {
       mounted = false;
       unsubscribe?.();
     };
-  }, [clearSession]);
+  }, [applyAuthenticatedSession, clearSession, resolveClientSessionExpiry]);
+
+  // Enforce 5-minute login session auto-logout while active or returning from sleep/tab switch
+  useEffect(() => {
+    if (!authToken || !sessionExpiresAt) return;
+
+    const checkExpiry = () => {
+      if (Date.now() >= sessionExpiresAt) {
+        expireSession(SESSION_EXPIRED_NOTICE);
+      }
+    };
+
+    const remainingMs = sessionExpiresAt - Date.now();
+    if (remainingMs <= 0) {
+      checkExpiry();
+      return;
+    }
+
+    const timeoutId = setTimeout(checkExpiry, remainingMs + 50);
+    const intervalId = setInterval(checkExpiry, 1000);
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        checkExpiry();
+      }
+    };
+
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+
+    return () => {
+      clearTimeout(timeoutId);
+      clearInterval(intervalId);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, [authToken, sessionExpiresAt, expireSession]);
 
   const syncStoreData = useCallback(
     async (forceCatalog = false) => {
@@ -145,6 +269,12 @@ export default function App() {
         ]);
 
         if (meRes.status === 401 || catRes.status === 401 || ordRes.status === 401) {
+          const failedRes = meRes.status === 401 ? meRes : catRes.status === 401 ? catRes : ordRes;
+          const errJson = await parseJsonSafe<{ code?: string; message?: string }>(failedRes);
+          if (errJson?.code === "SESSION_EXPIRED") {
+            await expireSession(errJson.message ?? SESSION_EXPIRED_NOTICE);
+            return;
+          }
           const sbClient = supabase ?? (await ensureSupabaseClient());
           if (sbClient) {
             const { error: sbErr } = await sbClient.auth.getUser();
@@ -158,7 +288,18 @@ export default function App() {
           return;
         }
 
-        const meData = await parseJsonSafe<{ status: string; user?: AuthUser }>(meRes);
+        const meData = await parseJsonSafe<{
+          status: string;
+          sessionExpiresAt?: number | null;
+          user?: AuthUser;
+        }>(meRes);
+        if (typeof meData?.sessionExpiresAt === "number") {
+          setSessionExpiresAt(meData.sessionExpiresAt);
+          if (Date.now() >= meData.sessionExpiresAt) {
+            await expireSession(SESSION_EXPIRED_NOTICE);
+            return;
+          }
+        }
         let nextUser: AuthUser | null =
           meData?.status === "success" && meData.user ? meData.user : null;
 
@@ -204,7 +345,7 @@ export default function App() {
         setLoadingSync(false);
       }
     },
-    [authToken, clearSession],
+    [authToken, clearSession, expireSession],
   );
 
   useEffect(() => {
@@ -214,6 +355,12 @@ export default function App() {
   }, [authToken, syncStoreData]);
 
   const handleSignOut = async () => {
+    if (authToken) {
+      fetch("/api/auth/logout", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${authToken}` },
+      }).catch(() => null);
+    }
     const client = supabase ?? (await ensureSupabaseClient());
     if (client) {
       try {
@@ -222,6 +369,7 @@ export default function App() {
         // Ignore network errors on sign out
       }
     }
+    setSessionNotice(null);
     clearSession();
   };
 
@@ -236,8 +384,9 @@ export default function App() {
   if (!authToken || !user) {
     return (
       <SecurityValidationScreen
-        onAuthenticated={(nextSession) => {
-          applyAuthenticatedSession(nextSession);
+        sessionNotice={sessionNotice}
+        onAuthenticated={(nextSession, nextExpiresAt) => {
+          applyAuthenticatedSession(nextSession, nextExpiresAt);
         }}
       />
     );
@@ -373,7 +522,7 @@ export default function App() {
             user={user}
             onRefreshCatalog={() => syncStoreData(true)}
             onOrderCompleted={handleOrderCompleted}
-            onUnauthorized={handleSignOut}
+            onUnauthorized={(reason) => (reason ? expireSession(reason) : handleSignOut())}
           />
         )}
 
@@ -387,7 +536,7 @@ export default function App() {
         {activeTab === "admin" && user.role === "admin" && (
           <AdminPanelView
             authToken={authToken}
-            onUnauthorized={handleSignOut}
+            onUnauthorized={(reason) => (reason ? expireSession(reason) : handleSignOut())}
             onCatalogChanged={() => syncStoreData(true)}
           />
         )}

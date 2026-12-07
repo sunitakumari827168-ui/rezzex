@@ -15,7 +15,8 @@ import {
 import { ensureSupabaseClient, formatSupabaseAuthError } from "../lib/supabase";
 
 interface SecurityValidationScreenProps {
-  onAuthenticated: (session: Session) => void;
+  onAuthenticated: (session: Session, sessionExpiresAt?: number | null) => void;
+  sessionNotice?: string | null;
 }
 
 type GateStage = "cloudflare" | "captcha" | "login" | "otp";
@@ -36,6 +37,7 @@ interface LoginStep1Response {
   challengeToken?: string;
   maskedTarget?: string;
   expiresInSeconds?: number;
+  sessionExpiresAt?: number;
   session?: {
     access_token: string;
     refresh_token: string;
@@ -61,7 +63,10 @@ declare global {
   }
 }
 
-export function SecurityValidationScreen({ onAuthenticated }: SecurityValidationScreenProps) {
+export function SecurityValidationScreen({
+  onAuthenticated,
+  sessionNotice,
+}: SecurityValidationScreenProps) {
   const [stage, setStage] = useState<GateStage>("cloudflare");
 
   // Stage 1: Cloudflare Security Verification
@@ -333,7 +338,10 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
     }
   };
 
-  const activateSupabaseSession = async (tokens: { access_token: string; refresh_token: string }) => {
+  const activateSupabaseSession = async (
+    tokens: { access_token: string; refresh_token: string },
+    sessionExpiresAt?: number | null,
+  ) => {
     const client = await ensureSupabaseClient();
     if (!client) {
       setLoginError(
@@ -352,7 +360,7 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
       return;
     }
 
-    onAuthenticated(data.session);
+    onAuthenticated(data.session, sessionExpiresAt ?? null);
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -410,7 +418,7 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
         return;
       }
 
-      await activateSupabaseSession(data.session);
+      await activateSupabaseSession(data.session, data.sessionExpiresAt ?? null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : undefined;
       setLoginError(formatSupabaseAuthError(msg, identifier));
@@ -444,7 +452,7 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
         return;
       }
 
-      await activateSupabaseSession(data.session);
+      await activateSupabaseSession(data.session, data.sessionExpiresAt ?? null);
     } catch {
       setLoginError("Network error while verifying Telegram OTP.");
     } finally {
@@ -506,6 +514,12 @@ export function SecurityValidationScreen({ onAuthenticated }: SecurityValidation
           </div>
 
           <div className="bg-[#050805] border border-[#00FF38]/60 rounded-2xl p-5 sm:p-7 space-y-6">
+            {sessionNotice && (
+              <div className="bg-amber-950/60 border border-amber-500/40 rounded-xl p-3 text-xs text-amber-200">
+                {sessionNotice}
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-2">
               <div className="space-y-0.5">
                 <h2 className="text-sm sm:text-base font-semibold tracking-wide text-[#00FF38]">
