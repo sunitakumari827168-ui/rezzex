@@ -32,6 +32,7 @@ interface AdminPanelViewProps {
   authToken: string;
   onUnauthorized: (reason?: string) => void;
   onCatalogChanged: () => void;
+  onBalanceChanged?: (nextAdminBalance?: number) => void;
 }
 
 interface SupabaseAdminUser {
@@ -65,6 +66,8 @@ interface AdminOverviewResponse {
   supabaseAdminEnabled?: boolean;
   resellerBalance: BalanceResponse;
   resellerBalanceUsdt: number;
+  upstreamBalanceUsdt?: number;
+  allocatedCustomerUsdt?: number;
   rateMultiplier: number;
   markupPercent: number;
   inrPerUsdt: number;
@@ -89,6 +92,7 @@ export function AdminPanelView({
   authToken,
   onUnauthorized,
   onCatalogChanged,
+  onBalanceChanged,
 }: AdminPanelViewProps) {
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [backendAvailable, setBackendAvailable] = useState<boolean>(true);
@@ -280,6 +284,9 @@ export function AdminPanelView({
         return;
       }
       setOverview(data);
+      if (typeof data.resellerBalanceUsdt === "number") {
+        onBalanceChanged?.(data.resellerBalanceUsdt);
+      }
       if (typeof data.supabaseAdminEnabled === "boolean") {
         setSbAdminEnabled(data.supabaseAdminEnabled);
       }
@@ -291,7 +298,7 @@ export function AdminPanelView({
     } finally {
       setLoadingOverview(false);
     }
-  }, [authToken, loadSupabaseUsers, loadSupabaseWallets, loadTelegramStatus, onUnauthorized]);
+  }, [authToken, loadSupabaseUsers, loadSupabaseWallets, loadTelegramStatus, onBalanceChanged, onUnauthorized]);
 
   useEffect(() => {
     loadOverview();
@@ -340,6 +347,7 @@ export function AdminPanelView({
           status: string;
           message?: string;
           walletSynced?: boolean;
+          adminBalance?: number;
           user?: SupabaseAdminUser;
         }>(res);
 
@@ -353,37 +361,53 @@ export function AdminPanelView({
         setNewBalanceUsdt("10");
         setNewTelegramChatId("");
         setActionNotice(
-          `Created login "${data.user?.email ?? resolvedEmail}" with $${initialBal.toFixed(2)} USDT${
+          `Created login "${data.user?.email ?? resolvedEmail}" with $${initialBal.toFixed(2)} USDT (deducted from admin balance)${
             data.walletSynced === false ? " (run wallet SQL setup to enable balance sync)." : "."
           }`,
         );
-        await Promise.all([loadSupabaseUsers(), loadSupabaseWallets()]);
+        if (typeof data.adminBalance === "number") {
+          onBalanceChanged?.(data.adminBalance);
+        }
+        await Promise.all([loadSupabaseUsers(), loadSupabaseWallets(), loadOverview()]);
         return;
       }
 
-      // 2. Top up / create persistent wallet row for existing customer
-      const client = await ensureSupabaseClient();
-      if (client && sbWalletsReady && identifier) {
+      // 2. Top up / create persistent wallet row for existing customer (server deducts from admin balance)
+      if (sbWalletsReady && identifier) {
         const displayName =
           existingAuthUser?.username ||
           existingWallet?.username ||
           (identifier.includes("@") ? identifier.split("@")[0] : identifier);
-        const currentBal = existingWallet?.balance ?? existingAuthUser?.balance ?? 0;
-        const nextBalance = Math.round((currentBal + initialBal) * 100) / 100;
 
-        const { error } = await client.from("wallets").upsert(
-          {
-            email: resolvedEmail,
-            username: displayName,
-            balance: nextBalance,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "email" },
-        );
+        let nextBalance = existingWallet?.balance ?? existingAuthUser?.balance ?? 0;
+        let nextAdminBal: number | undefined;
 
-        if (error) {
-          setSbError(error.message);
-          return;
+        if (initialBal > 0 || !existingWallet) {
+          const adjRes = await fetch("/api/admin/wallets/adjust", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              email: resolvedEmail,
+              username: displayName,
+              delta: initialBal,
+              allowZeroInit: !existingWallet,
+            }),
+          });
+          const adjData = await parseJsonSafe<{
+            status: string;
+            balance?: number;
+            adminBalance?: number;
+            message?: string;
+          }>(adjRes);
+          if (!adjRes.ok || !adjData || adjData.status !== "success") {
+            setSbError(adjData?.message ?? "Could not allocate USDT from admin balance.");
+            return;
+          }
+          nextBalance = adjData.balance ?? Math.round((nextBalance + initialBal) * 100) / 100;
+          nextAdminBal = adjData.adminBalance;
         }
 
         let tgNoticeSuffix = "";
@@ -414,10 +438,13 @@ export function AdminPanelView({
         setNewTelegramChatId("");
         setActionNotice(
           existingWallet || existingAuthUser
-            ? `Added $${initialBal.toFixed(2)} USDT to "${resolvedEmail}" (new balance: $${nextBalance.toFixed(2)} USDT)${tgNoticeSuffix}.`
+            ? `Added $${initialBal.toFixed(2)} USDT to "${resolvedEmail}" (balance: $${nextBalance.toFixed(2)} USDT; deducted from admin)${tgNoticeSuffix}.`
             : `Created wallet for "${resolvedEmail}" with $${nextBalance.toFixed(2)} USDT${tgNoticeSuffix}.`,
         );
-        await Promise.all([loadSupabaseWallets(), loadSupabaseUsers(), loadTelegramStatus()]);
+        if (typeof nextAdminBal === "number") {
+          onBalanceChanged?.(nextAdminBal);
+        }
+        await Promise.all([loadSupabaseWallets(), loadSupabaseUsers(), loadTelegramStatus(), loadOverview()]);
         return;
       }
 
@@ -438,6 +465,7 @@ export function AdminPanelView({
         const data = await parseJsonSafe<{
           status: string;
           message?: string;
+          adminBalance?: number;
           customer?: CustomerSummary;
         }>(res);
         if (data && data.status === "success" && data.customer) {
@@ -445,8 +473,11 @@ export function AdminPanelView({
           setNewPassword("");
           setNewBalanceUsdt("10");
           setActionNotice(
-            `Created customer "${data.customer.username}" with $${data.customer.balance.toFixed(2)} USDT.`,
+            `Created customer "${data.customer.username}" with $${data.customer.balance.toFixed(2)} USDT (deducted from admin balance).`,
           );
+          if (typeof data.adminBalance === "number") {
+            onBalanceChanged?.(data.adminBalance);
+          }
           loadOverview();
         } else if (data?.message) {
           setOverviewError(data.message);
@@ -473,30 +504,46 @@ export function AdminPanelView({
     if (!Number.isFinite(delta) || delta === 0) return;
     setActionNotice(null);
     setSbError(null);
-    const client = await ensureSupabaseClient();
-    if (!client) return;
 
-    const nextBalance = Math.max(0, Math.round((wallet.balance + delta) * 100) / 100);
-    const { error } = await client.from("wallets").upsert(
-      {
-        email: wallet.email,
-        username: wallet.username,
-        balance: nextBalance,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "email" },
-    );
+    try {
+      const res = await fetch("/api/admin/wallets/adjust", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          email: wallet.email,
+          username: wallet.username,
+          delta,
+        }),
+      });
+      const data = await parseJsonSafe<{
+        status: string;
+        balance?: number;
+        adminBalance?: number;
+        message?: string;
+      }>(res);
 
-    if (error) {
-      setSbError(error.message);
-      return;
+      if (!res.ok || !data || data.status !== "success") {
+        setSbError(data?.message ?? "Could not update customer USDT wallet.");
+        return;
+      }
+
+      const nextBalance = Number(data.balance ?? 0);
+      setCreditAmounts((prev) => ({ ...prev, [wallet.email]: "" }));
+      setActionNotice(
+        delta > 0
+          ? `Gave $${delta.toFixed(2)} USDT to "${wallet.email}" (wallet: $${nextBalance.toFixed(2)} USDT · deducted from admin).`
+          : `Updated "${wallet.email}" wallet to $${nextBalance.toFixed(2)} USDT (refunded to admin).`,
+      );
+      if (typeof data.adminBalance === "number") {
+        onBalanceChanged?.(data.adminBalance);
+      }
+      await Promise.all([loadSupabaseWallets(), loadSupabaseUsers(), loadOverview()]);
+    } catch {
+      setSbError("Network error while updating customer wallet.");
     }
-
-    setCreditAmounts((prev) => ({ ...prev, [wallet.email]: "" }));
-    setActionNotice(
-      `Updated "${wallet.email}" wallet to $${nextBalance.toFixed(2)} USDT.`,
-    );
-    await Promise.all([loadSupabaseWallets(), loadSupabaseUsers()]);
   };
 
   const handleDeleteSupabaseWallet = async (email: string) => {
@@ -510,8 +557,8 @@ export function AdminPanelView({
       setSbError(error.message);
       return;
     }
-    setActionNotice(`Removed wallet "${email}".`);
-    await Promise.all([loadSupabaseWallets(), loadSupabaseUsers()]);
+    setActionNotice(`Removed wallet "${email}" and returned unused USDT to admin balance.`);
+    await Promise.all([loadSupabaseWallets(), loadSupabaseUsers(), loadOverview()]);
   };
 
   const handleResetUserPassword = async (userId: string, email: string) => {
@@ -593,7 +640,7 @@ export function AdminPanelView({
       }
       setConfirmDeleteUserId(null);
       setActionNotice(`Deleted login and wallet for "${email}".`);
-      await Promise.all([loadSupabaseUsers(), loadSupabaseWallets()]);
+      await Promise.all([loadSupabaseUsers(), loadSupabaseWallets(), loadOverview()]);
     } catch {
       setSbError("Network error while deleting customer account.");
     } finally {
@@ -704,6 +751,7 @@ export function AdminPanelView({
         status: string;
         username?: string;
         balance?: number;
+        adminBalance?: number;
         message?: string;
       }>(res);
       if (!res.ok || !data || data.status !== "success") {
@@ -714,6 +762,9 @@ export function AdminPanelView({
       setActionNotice(
         `Updated "${data.username}" balance to $${Number(data.balance ?? 0).toFixed(2)} USDT.`,
       );
+      if (typeof data.adminBalance === "number") {
+        onBalanceChanged?.(data.adminBalance);
+      }
       loadOverview();
     } catch {
       setOverviewError("Network error while updating customer balance.");
@@ -1035,8 +1086,13 @@ export function AdminPanelView({
               : "—"}
           </div>
           {overview?.resellerBalance?.status === "success" && (
-            <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-              Upstream: ₹{Number(overview.resellerBalance.balance ?? 0).toFixed(2)} INR
+            <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5 space-y-0.5">
+              <div>Upstream: ₹{Number(overview.resellerBalance.balance ?? 0).toFixed(2)} INR</div>
+              {(overview.allocatedCustomerUsdt ?? 0) > 0 && (
+                <div className="text-fuchsia-300/90">
+                  Allocated: -${Number(overview.allocatedCustomerUsdt).toFixed(2)} USDT
+                </div>
+              )}
             </div>
           )}
         </div>

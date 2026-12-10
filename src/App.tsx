@@ -538,6 +538,13 @@ export default function App() {
             authToken={authToken}
             onUnauthorized={(reason) => (reason ? expireSession(reason) : handleSignOut())}
             onCatalogChanged={() => syncStoreData(true)}
+            onBalanceChanged={(nextBalance) => {
+              if (typeof nextBalance === "number") {
+                setUser((prev) => (prev ? { ...prev, balance: nextBalance } : prev));
+              } else {
+                syncStoreData(false);
+              }
+            }}
           />
         )}
       </main>

@@ -299,7 +299,6 @@ interface EncryptedOtpChallengePayload {
 
 const inMemoryOtpState = new Map<string, { attempts: number; consumed: boolean }>();
 const fallbackTelegramChatIds = new Map<string, string>();
-const consumedMathCaptchaIds = new Set<string>();
 const inMemoryLoginSessionExpiries = new Map<string, number>();
 
 function decodeJwtIssuedAtMs(jwt: string): number | null {
@@ -340,81 +339,6 @@ async function stampLoginSessionExpiry(
     }).catch(() => null);
   }
   return expiresAt;
-}
-
-function getCloudflareTurnstileConfig(): { siteKey: string; secretKey: string } {
-  const siteKey = (
-    process.env.CLOUDFLARE_TURNSTILE_SITE_KEY ??
-    process.env.VITE_CLOUDFLARE_TURNSTILE_SITE_KEY ??
-    ""
-  ).trim();
-  const secretKey = (process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY ?? "").trim();
-  if (!siteKey || !secretKey) {
-    return { siteKey: "", secretKey: "" };
-  }
-  return { siteKey, secretKey };
-}
-
-interface EncryptedMathCaptchaPayload {
-  jti: string;
-  answer: number;
-  exp: number;
-}
-
-function createMathCaptchaChallenge(): { captchaToken: string; a: number; b: number } {
-  const a = crypto.randomInt(3, 25);
-  const b = crypto.randomInt(2, 20);
-  const payload: EncryptedMathCaptchaPayload = {
-    jti: crypto.randomUUID(),
-    answer: a + b,
-    exp: Date.now() + 5 * 60 * 1000,
-  };
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", getOtpAesKey(), iv);
-  const encrypted = Buffer.concat([
-    cipher.update(JSON.stringify(payload), "utf8"),
-    cipher.final(),
-  ]);
-  const tag = cipher.getAuthTag();
-  const captchaToken = `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
-  return { captchaToken, a, b };
-}
-
-function decryptMathCaptchaChallenge(token: string): EncryptedMathCaptchaPayload | null {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  try {
-    const iv = Buffer.from(parts[0], "base64url");
-    const tag = Buffer.from(parts[1], "base64url");
-    const encrypted = Buffer.from(parts[2], "base64url");
-    if (iv.length !== 12 || tag.length !== 16 || encrypted.length === 0) return null;
-    const decipher = crypto.createDecipheriv("aes-256-gcm", getOtpAesKey(), iv);
-    decipher.setAuthTag(tag);
-    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8");
-    const parsed = JSON.parse(decrypted) as EncryptedMathCaptchaPayload;
-    if (
-      !parsed ||
-      typeof parsed.jti !== "string" ||
-      typeof parsed.answer !== "number" ||
-      typeof parsed.exp !== "number"
-    ) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function verifyGateSignedToken(token: string, expectedType: "cf_gate" | "human_verified"): boolean {
-  if (!token) return false;
-  const parsed = verifySignedPayload<{ typ?: unknown; exp?: unknown }>(token);
-  return Boolean(
-    parsed &&
-      parsed.typ === expectedType &&
-      typeof parsed.exp === "number" &&
-      parsed.exp > Date.now(),
-  );
 }
 
 function getTelegramBotToken(): string {
@@ -906,6 +830,78 @@ async function callMswApi<T extends { status: string; message?: string; code?: s
   }
 }
 
+async function fetchTotalCustomerWalletsUsdt(adminToken?: string): Promise<number> {
+  let total = 0;
+  for (const c of customers.values()) {
+    if (Number.isFinite(c.balance) && c.balance > 0) {
+      total += c.balance;
+    }
+  }
+
+  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
+  const serviceKey = getSupabaseServiceRoleKey();
+  if (!supabaseUrl) return roundUsdt(total);
+
+  const headers: Record<string, string> | null = serviceKey
+    ? buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" })
+    : adminToken && supabaseAnonKey
+      ? {
+          Authorization: `Bearer ${adminToken}`,
+          apikey: supabaseAnonKey,
+          Accept: "application/json",
+        }
+      : null;
+
+  if (!headers) return roundUsdt(total);
+
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/wallets?select=email,balance`, { headers });
+    if (!res.ok) return roundUsdt(total);
+    const rows = (await res.json().catch(() => [])) as Array<{ email?: unknown; balance?: unknown }>;
+    if (!Array.isArray(rows)) return roundUsdt(total);
+    for (const row of rows) {
+      const email = typeof row.email === "string" ? row.email.trim().toLowerCase() : "";
+      if (email && isProtectedAdminAccount(email)) continue;
+      const bal = Number(row.balance);
+      if (Number.isFinite(bal) && bal > 0) {
+        total += bal;
+      }
+    }
+  } catch {
+    // Keep in-memory sum on transient network error
+  }
+
+  return roundUsdt(total);
+}
+
+async function computeAdminBalanceSnapshot(adminToken?: string): Promise<{
+  upstreamOk: boolean;
+  upstreamBalanceResponse: BalanceResponse;
+  upstreamAdminUsdt: number;
+  allocatedCustomerUsdt: number;
+  availableAdminUsdt: number;
+}> {
+  const [balData, allocatedCustomerUsdt] = await Promise.all([
+    callMswApi<BalanceResponse>({ action: "balance" }),
+    fetchTotalCustomerWalletsUsdt(adminToken),
+  ]);
+  const upstreamOk = balData.status === "success" && typeof balData.balance === "number";
+  const upstreamAdminUsdt = upstreamOk
+    ? roundUsdt((Number(balData.balance) / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER)
+    : 0;
+  const availableAdminUsdt = upstreamOk
+    ? Math.max(0, roundUsdt(upstreamAdminUsdt - allocatedCustomerUsdt))
+    : 0;
+
+  return {
+    upstreamOk,
+    upstreamBalanceResponse: balData,
+    upstreamAdminUsdt,
+    allocatedCustomerUsdt,
+    availableAdminUsdt,
+  };
+}
+
 async function fetchCatalogCached(forceRefresh = false): Promise<CatalogResponse> {
   if (!forceRefresh && catalogCache && Date.now() < catalogCache.expiresAt) {
     return { status: "success", products: catalogCache.products };
@@ -994,146 +990,9 @@ export function createApiApp(): express.Express {
 
   app.get("/api/auth/config", (_req: Request, res: Response) => {
     const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-    const { siteKey } = getCloudflareTurnstileConfig();
     res.json({
       supabaseUrl,
       supabaseAnonKey,
-      turnstileSiteKey: siteKey,
-    });
-  });
-
-  // Step 0A: Cloudflare Turnstile / Human Check Gate
-  app.post("/api/auth/verify-cloudflare", async (req: Request, res: Response) => {
-    const { secretKey } = getCloudflareTurnstileConfig();
-    const turnstileToken =
-      typeof req.body?.turnstileToken === "string" ? req.body.turnstileToken.trim() : "";
-
-    if (secretKey) {
-      if (!turnstileToken) {
-        res.status(400).json({
-          status: "error",
-          message: "Complete the Cloudflare security check to continue.",
-        });
-        return;
-      }
-
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 10000);
-      try {
-        const verifyRes = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({
-            secret: secretKey,
-            response: turnstileToken,
-          }),
-          signal: controller.signal,
-        });
-        const verifyJson = (await verifyRes.json().catch(() => null)) as { success?: boolean } | null;
-        if (!verifyRes.ok || !verifyJson?.success) {
-          res.status(403).json({
-            status: "error",
-            message: "Cloudflare verification failed. Please retry the security check.",
-          });
-          return;
-        }
-      } catch {
-        res.status(502).json({
-          status: "error",
-          message: "Unable to verify Cloudflare challenge right now. Please try again.",
-        });
-        return;
-      } finally {
-        clearTimeout(timeout);
-      }
-    }
-
-    const cfGateToken = signPayload({
-      typ: "cf_gate",
-      jti: crypto.randomUUID(),
-      exp: Date.now() + 15 * 60 * 1000,
-    });
-
-    res.json({
-      status: "success",
-      cfGateToken,
-      captcha: createMathCaptchaChallenge(),
-    });
-  });
-
-  // Step 0B: Issue a fresh Sum CAPTCHA after Cloudflare verification
-  app.get("/api/auth/math-captcha", (req: Request, res: Response) => {
-    const cfGateToken =
-      typeof req.headers["x-cf-gate"] === "string"
-        ? req.headers["x-cf-gate"].trim()
-        : typeof req.query.cfGateToken === "string"
-          ? req.query.cfGateToken.trim()
-          : "";
-
-    if (!verifyGateSignedToken(cfGateToken, "cf_gate")) {
-      res.status(403).json({
-        status: "error",
-        message: "Complete Cloudflare verification first.",
-      });
-      return;
-    }
-
-    res.json({
-      status: "success",
-      ...createMathCaptchaChallenge(),
-    });
-  });
-
-  // Step 0C: Verify Sum CAPTCHA answer and issue humanProofToken for login
-  app.post("/api/auth/verify-math-captcha", (req: Request, res: Response) => {
-    const cfGateToken = typeof req.body?.cfGateToken === "string" ? req.body.cfGateToken.trim() : "";
-    const captchaToken = typeof req.body?.captchaToken === "string" ? req.body.captchaToken.trim() : "";
-    const rawAnswer = typeof req.body?.answer === "string" ? req.body.answer.trim() : String(req.body?.answer ?? "").trim();
-
-    if (!verifyGateSignedToken(cfGateToken, "cf_gate")) {
-      res.status(403).json({
-        status: "error",
-        code: "CF_GATE_EXPIRED",
-        message: "Cloudflare check expired. Please verify again.",
-      });
-      return;
-    }
-
-    const parsed = captchaToken ? decryptMathCaptchaChallenge(captchaToken) : null;
-    if (!parsed || Date.now() > parsed.exp || consumedMathCaptchaIds.has(parsed.jti)) {
-      res.status(400).json({
-        status: "error",
-        message: "Sum CAPTCHA expired. Solve the new calculation below.",
-        nextCaptcha: createMathCaptchaChallenge(),
-      });
-      return;
-    }
-
-    // Always burn each puzzle once attempted so bots cannot brute-force a single puzzle
-    consumedMathCaptchaIds.add(parsed.jti);
-    if (consumedMathCaptchaIds.size > 5000) {
-      consumedMathCaptchaIds.clear();
-    }
-
-    const numericAnswer = Number(rawAnswer);
-    if (!/^-?\d{1,4}$/.test(rawAnswer) || !Number.isInteger(numericAnswer) || numericAnswer !== parsed.answer) {
-      res.status(400).json({
-        status: "error",
-        message: "Incorrect sum. Please solve the new calculation.",
-        nextCaptcha: createMathCaptchaChallenge(),
-      });
-      return;
-    }
-
-    const humanProofToken = signPayload({
-      typ: "human_verified",
-      jti: crypto.randomUUID(),
-      exp: Date.now() + 15 * 60 * 1000,
-    });
-
-    res.json({
-      status: "success",
-      humanProofToken,
     });
   });
 
@@ -1258,21 +1117,10 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Sign-In Step 1 (Requires verified Cloudflare + Sum CAPTCHA proof; Password check + optional Telegram OTP)
+  // Sign-In Step 1 (Password check + optional Telegram OTP)
   app.post("/api/auth/login-step1", async (req: Request, res: Response) => {
     const identifier = typeof req.body?.identifier === "string" ? req.body.identifier.trim() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
-    const humanProofToken =
-      typeof req.body?.humanProofToken === "string" ? req.body.humanProofToken.trim() : "";
-
-    if (!verifyGateSignedToken(humanProofToken, "human_verified")) {
-      res.status(403).json({
-        status: "error",
-        code: "HUMAN_VERIFICATION_REQUIRED",
-        message: "Verification expired. Complete Cloudflare & Sum CAPTCHA to sign in.",
-      });
-      return;
-    }
 
     if (!identifier || !password) {
       res.status(400).json({
@@ -1773,15 +1621,14 @@ export function createApiApp(): express.Express {
   app.get("/api/store/me", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const session = req.sessionUser!;
     if (session.role === "admin") {
-      const bal = await callMswApi<BalanceResponse>({ action: "balance" });
-      const inrBal = bal.status === "success" && typeof bal.balance === "number" ? bal.balance : 0;
+      const snapshot = await computeAdminBalanceSnapshot(session.token);
       res.json({
         status: "success",
         sessionExpiresAt: session.sessionExpiresAt ?? null,
         user: {
           username: session.username,
           role: "admin",
-          balance: roundUsdt((inrBal / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER),
+          balance: snapshot.availableAdminUsdt,
         },
       });
       return;
@@ -2052,9 +1899,9 @@ export function createApiApp(): express.Express {
   });
 
   // --- ADMIN API ROUTES ---
-  app.get("/api/admin/overview", requireAdmin, async (_req: Request, res: Response) => {
-    const [balData, catData] = await Promise.all([
-      callMswApi<BalanceResponse>({ action: "balance" }),
+  app.get("/api/admin/overview", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const [snapshot, catData] = await Promise.all([
+      computeAdminBalanceSnapshot(req.sessionUser?.token),
       fetchCatalogCached(false),
     ]);
 
@@ -2083,11 +1930,10 @@ export function createApiApp(): express.Express {
       status: "success",
       configured: Boolean(getMswApiKey()),
       supabaseAdminEnabled,
-      resellerBalance: balData,
-      resellerBalanceUsdt:
-        balData.status === "success" && typeof balData.balance === "number"
-          ? roundUsdt((balData.balance / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER)
-          : 0,
+      resellerBalance: snapshot.upstreamBalanceResponse,
+      resellerBalanceUsdt: snapshot.availableAdminUsdt,
+      upstreamBalanceUsdt: snapshot.upstreamAdminUsdt,
+      allocatedCustomerUsdt: snapshot.allocatedCustomerUsdt,
       rateMultiplier,
       markupPercent,
       inrPerUsdt,
@@ -2245,6 +2091,32 @@ export function createApiApp(): express.Express {
     const displayName = identifier.includes("@") ? localPart : identifier;
     const roundedBalance = roundUsdt(initialBalance);
 
+    let adminBalanceAfter = 0;
+    if (roundedBalance > 0) {
+      const snapshot = await computeAdminBalanceSnapshot(req.sessionUser?.token);
+      if (!snapshot.upstreamOk) {
+        res.status(400).json({
+          status: "error",
+          message:
+            snapshot.upstreamBalanceResponse.message ??
+            "Upstream admin balance is unavailable ($0.00 USDT). Cannot allocate USDT right now.",
+        });
+        return;
+      }
+      if (roundedBalance > snapshot.availableAdminUsdt) {
+        res.status(400).json({
+          status: "error",
+          code: "INSUFFICIENT_ADMIN_BALANCE",
+          message: `Insufficient admin USDT balance. Available: $${snapshot.availableAdminUsdt.toFixed(2)} USDT, requested: $${roundedBalance.toFixed(2)} USDT.`,
+        });
+        return;
+      }
+      adminBalanceAfter = roundUsdt(snapshot.availableAdminUsdt - roundedBalance);
+    } else {
+      const snapshot = await computeAdminBalanceSnapshot(req.sessionUser?.token);
+      adminBalanceAfter = snapshot.availableAdminUsdt;
+    }
+
     try {
       const createRes = await fetch(`${supabaseUrl}/auth/v1/admin/users`, {
         method: "POST",
@@ -2327,6 +2199,7 @@ export function createApiApp(): express.Express {
       res.json({
         status: "success",
         walletSynced,
+        adminBalance: adminBalanceAfter,
         user: {
           id: createdData.id,
           email,
@@ -2823,7 +2696,162 @@ export function createApiApp(): express.Express {
     },
   );
 
-  app.post("/api/admin/customers", requireAdmin, (req: Request, res: Response) => {
+  // Server-enforced Supabase wallet credit/deduct with admin balance deduction
+  app.post("/api/admin/wallets/adjust", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const providedName = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+    const rawDelta = Number(req.body?.delta);
+
+    if (!email || email.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ status: "error", message: "Enter a valid customer email." });
+      return;
+    }
+    if (isProtectedAdminAccount(email) || email === req.sessionUser?.email?.toLowerCase()) {
+      res.status(403).json({ status: "error", message: "Cannot adjust an administrator wallet here." });
+      return;
+    }
+    const allowZeroInit = Boolean(req.body?.allowZeroInit);
+    if (!Number.isFinite(rawDelta) || Math.abs(rawDelta) > 100000 || (!allowZeroInit && rawDelta === 0)) {
+      res.status(400).json({ status: "error", message: "Provide a valid non-zero USDT amount." });
+      return;
+    }
+
+    const delta = roundUsdt(rawDelta);
+    if (!allowZeroInit && delta === 0) {
+      res.status(400).json({ status: "error", message: "USDT amount is too small." });
+      return;
+    }
+
+    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
+    const serviceKey = getSupabaseServiceRoleKey();
+    const adminToken = req.sessionUser?.token;
+    if (!supabaseUrl || (!serviceKey && (!adminToken || !supabaseAnonKey))) {
+      res.status(503).json({
+        status: "error",
+        message: "Supabase wallet configuration is missing on the server.",
+      });
+      return;
+    }
+
+    const readHeaders: Record<string, string> = serviceKey
+      ? buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" })
+      : {
+          Authorization: `Bearer ${adminToken!}`,
+          apikey: supabaseAnonKey,
+          Accept: "application/json",
+        };
+    const writeHeaders: Record<string, string> = serviceKey
+      ? buildSupabaseServiceHeaders(serviceKey, {
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates",
+        })
+      : {
+          Authorization: `Bearer ${adminToken!}`,
+          apikey: supabaseAnonKey,
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates",
+        };
+
+    try {
+      const snapshot = await computeAdminBalanceSnapshot(adminToken);
+      if (delta > 0) {
+        if (!snapshot.upstreamOk) {
+          res.status(400).json({
+            status: "error",
+            message:
+              snapshot.upstreamBalanceResponse.message ??
+              "Upstream admin balance is unavailable ($0.00 USDT). Cannot add customer balance right now.",
+          });
+          return;
+        }
+        if (delta > snapshot.availableAdminUsdt) {
+          res.status(400).json({
+            status: "error",
+            code: "INSUFFICIENT_ADMIN_BALANCE",
+            message: `Insufficient admin USDT balance. Available: $${snapshot.availableAdminUsdt.toFixed(2)} USDT, requested: $${delta.toFixed(2)} USDT.`,
+          });
+          return;
+        }
+      }
+
+      const existingRes = await fetch(
+        `${supabaseUrl}/rest/v1/wallets?email=ilike.${encodeURIComponent(email)}&select=email,username,balance&limit=1`,
+        { headers: readHeaders },
+      );
+      if (!existingRes.ok) {
+        const errBody = (await existingRes.json().catch(() => null)) as {
+          code?: string;
+          message?: string;
+        } | null;
+        res.status(400).json({
+          status: "error",
+          code: errBody?.code,
+          message: errBody?.message ?? "Could not read customer wallet from Supabase.",
+        });
+        return;
+      }
+
+      const rows = (await existingRes.json().catch(() => [])) as Array<{
+        email?: string;
+        username?: string;
+        balance?: unknown;
+      }>;
+      const existing = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+      const currentBal =
+        existing && Number.isFinite(Number(existing.balance))
+          ? roundUsdt(Math.max(0, Number(existing.balance)))
+          : 0;
+      const nextBalance = Math.max(0, roundUsdt(currentBal + delta));
+      const actualChange = roundUsdt(nextBalance - currentBal);
+      const displayName =
+        providedName ||
+        (typeof existing?.username === "string" && existing.username.trim()
+          ? existing.username.trim()
+          : email.split("@")[0] || "customer");
+
+      const upsertRes = await fetch(`${supabaseUrl}/rest/v1/wallets?on_conflict=email`, {
+        method: "POST",
+        headers: writeHeaders,
+        body: JSON.stringify({
+          email,
+          username: displayName,
+          balance: nextBalance,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+
+      if (!upsertRes.ok) {
+        const errBody = (await upsertRes.json().catch(() => null)) as {
+          code?: string;
+          message?: string;
+        } | null;
+        res.status(400).json({
+          status: "error",
+          code: errBody?.code,
+          message: errBody?.message ?? "Could not update customer wallet in Supabase.",
+        });
+        return;
+      }
+
+      const adminBalance = snapshot.upstreamOk
+        ? Math.max(0, roundUsdt(snapshot.availableAdminUsdt - actualChange))
+        : 0;
+
+      res.json({
+        status: "success",
+        email,
+        balance: nextBalance,
+        adminBalance,
+      });
+    } catch {
+      res.status(502).json({
+        status: "error",
+        message: "Failed to communicate with Supabase wallets table.",
+      });
+    }
+  });
+
+  app.post("/api/admin/customers", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     const initialBalance = Number(req.body?.balance ?? 0);
@@ -2861,18 +2889,41 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const roundedInit = roundUsdt(initialBalance);
+    const snapshot = await computeAdminBalanceSnapshot(req.sessionUser?.token);
+    if (roundedInit > 0) {
+      if (!snapshot.upstreamOk) {
+        res.status(400).json({
+          status: "error",
+          message:
+            snapshot.upstreamBalanceResponse.message ??
+            "Upstream admin balance is unavailable ($0.00 USDT). Cannot allocate USDT right now.",
+        });
+        return;
+      }
+      if (roundedInit > snapshot.availableAdminUsdt) {
+        res.status(400).json({
+          status: "error",
+          code: "INSUFFICIENT_ADMIN_BALANCE",
+          message: `Insufficient admin USDT balance. Available: $${snapshot.availableAdminUsdt.toFixed(2)} USDT, requested: $${roundedInit.toFixed(2)} USDT.`,
+        });
+        return;
+      }
+    }
+
     const { salt, hash } = hashSecret(password);
     const record: CustomerRecord = {
       username: rawUser,
       salt,
       passwordHash: hash,
-      balance: roundUsdt(initialBalance),
+      balance: roundedInit,
       createdAt: new Date().toISOString(),
     };
     customers.set(key, record);
 
     res.json({
       status: "success",
+      adminBalance: Math.max(0, roundUsdt(snapshot.availableAdminUsdt - roundedInit)),
       customer: {
         username: record.username,
         balance: record.balance,
@@ -2882,7 +2933,7 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.post("/api/admin/customers/credit", requireAdmin, (req: Request, res: Response) => {
+  app.post("/api/admin/customers/credit", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
     const amount = Number(req.body?.amount);
     const record = customers.get(rawUser.toLowerCase());
@@ -2895,8 +2946,41 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    record.balance = roundUsdt(Math.max(0, record.balance + amount));
-    res.json({ status: "success", username: record.username, balance: record.balance });
+    const roundedAmount = roundUsdt(amount);
+    const snapshot = await computeAdminBalanceSnapshot(req.sessionUser?.token);
+    if (roundedAmount > 0) {
+      if (!snapshot.upstreamOk) {
+        res.status(400).json({
+          status: "error",
+          message:
+            snapshot.upstreamBalanceResponse.message ??
+            "Upstream admin balance is unavailable ($0.00 USDT). Cannot add balance right now.",
+        });
+        return;
+      }
+      if (roundedAmount > snapshot.availableAdminUsdt) {
+        res.status(400).json({
+          status: "error",
+          code: "INSUFFICIENT_ADMIN_BALANCE",
+          message: `Insufficient admin USDT balance. Available: $${snapshot.availableAdminUsdt.toFixed(2)} USDT, requested: $${roundedAmount.toFixed(2)} USDT.`,
+        });
+        return;
+      }
+    }
+
+    const previousBal = record.balance;
+    record.balance = roundUsdt(Math.max(0, record.balance + roundedAmount));
+    const actualChange = roundUsdt(record.balance - previousBal);
+    const adminBalance = snapshot.upstreamOk
+      ? Math.max(0, roundUsdt(snapshot.availableAdminUsdt - actualChange))
+      : 0;
+
+    res.json({
+      status: "success",
+      username: record.username,
+      balance: record.balance,
+      adminBalance,
+    });
   });
 
   app.delete("/api/admin/customers/:username", requireAdmin, (req: Request, res: Response) => {
