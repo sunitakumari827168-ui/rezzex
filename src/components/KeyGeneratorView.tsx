@@ -245,16 +245,16 @@ export function KeyGeneratorView({
 
   return (
     <div className="relative grid grid-cols-1 lg:grid-cols-12 gap-6 items-start min-w-0 w-full">
-      {/* Diagonal username watermark (~500 instances, non-blocking) */}
+      {/* Diagonal username watermark (500 instances, non-blocking) */}
       <div
         aria-hidden="true"
-        className="fixed inset-0 z-30 pointer-events-none select-none overflow-hidden flex items-center justify-center"
+        className="fixed inset-0 z-40 pointer-events-none select-none overflow-hidden flex items-center justify-center"
       >
-        <div className="w-[180vw] h-[180vh] shrink-0 -rotate-24 grid grid-cols-10 sm:grid-cols-[repeat(20,minmax(0,1fr))] content-center justify-items-center gap-x-4 gap-y-6">
+        <div className="w-[150vw] h-[150vh] shrink-0 -rotate-24 grid grid-cols-10 sm:grid-cols-[repeat(20,minmax(0,1fr))] content-center justify-items-center gap-x-2 gap-y-4">
           {WATERMARK_ITEMS.map((i) => (
             <span
               key={i}
-              className="font-mono text-[10px] sm:text-[11px] font-semibold tracking-wider text-fuchsia-100/[0.06] whitespace-nowrap"
+              className="font-mono text-[11px] sm:text-xs font-semibold tracking-wider text-fuchsia-200/15 whitespace-nowrap"
             >
               {watermarkText}
             </span>

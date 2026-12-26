@@ -22,8 +22,9 @@ export const WALLETS_SETUP_SQL = `create table if not exists public.wallets (
   updated_at timestamptz not null default now()
 );
 
-grant usage on schema public to anon, authenticated;
+grant usage on schema public to anon, authenticated, service_role;
 grant select, insert, update, delete on table public.wallets to authenticated;
+grant all privileges on table public.wallets to service_role;
 
 alter table public.wallets enable row level security;
 
@@ -108,6 +109,9 @@ create table if not exists public.license_orders (
 create index if not exists idx_license_orders_created_at on public.license_orders (created_at desc);
 create index if not exists idx_license_orders_owner_username on public.license_orders (lower(owner_username));
 
+grant select, insert, update, delete on table public.license_orders to authenticated;
+grant all privileges on table public.license_orders to service_role;
+
 alter table public.license_orders enable row level security;
 
 drop policy if exists "license_orders_select_policy" on public.license_orders;
@@ -124,6 +128,9 @@ create table if not exists public.app_settings (
   config jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now()
 );
+
+grant select, insert, update, delete on table public.app_settings to authenticated;
+grant all privileges on table public.app_settings to service_role;
 
 alter table public.app_settings enable row level security;
 
