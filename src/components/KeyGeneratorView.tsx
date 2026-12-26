@@ -22,6 +22,8 @@ import type {
   ProductDuration,
 } from "../types/reseller";
 
+const WATERMARK_ITEMS = Array.from({ length: 500 }, (_, i) => i);
+
 interface KeyGeneratorViewProps {
   loadingCatalog: boolean;
   catalogError: string | null;
@@ -239,8 +241,27 @@ export function KeyGeneratorView({
     }
   };
 
+  const watermarkText = (user.username || "user").trim();
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start min-w-0 w-full">
+    <div className="relative grid grid-cols-1 lg:grid-cols-12 gap-6 items-start min-w-0 w-full">
+      {/* Diagonal username watermark (~500 instances, non-blocking) */}
+      <div
+        aria-hidden="true"
+        className="fixed inset-0 z-30 pointer-events-none select-none overflow-hidden flex items-center justify-center"
+      >
+        <div className="w-[180vw] h-[180vh] shrink-0 -rotate-24 grid grid-cols-10 sm:grid-cols-[repeat(20,minmax(0,1fr))] content-center justify-items-center gap-x-4 gap-y-6">
+          {WATERMARK_ITEMS.map((i) => (
+            <span
+              key={i}
+              className="font-mono text-[10px] sm:text-[11px] font-semibold tracking-wider text-fuchsia-100/[0.06] whitespace-nowrap"
+            >
+              {watermarkText}
+            </span>
+          ))}
+        </div>
+      </div>
+
       {/* Left: Key Generator Card */}
       <section className="lg:col-span-6 min-w-0 w-full bg-[#0E071B] border border-fuchsia-500/35 rounded-2xl p-4 sm:p-8 space-y-6">
         <div className="text-center space-y-1">

@@ -1902,43 +1902,96 @@ export function createApiApp(): Express {
   app.post("/api/admin/wallets/adjust", requireAdmin, async (req: Request, res: Response) => {
     const adminClient = createSupabaseAdminClient();
     if (!adminClient) {
-      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is not configured." });
+      res.status(503).json({
+        status: "error",
+        code: "MISSING_SERVICE_KEY",
+        message: "SUPABASE_SERVICE_ROLE_KEY is not configured on the server.",
+      });
       return;
     }
     const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const username =
-      typeof req.body?.username === "string" ? req.body.username.trim() : email.split("@")[0];
+      typeof req.body?.username === "string" && req.body.username.trim()
+        ? req.body.username.trim()
+        : email.split("@")[0] || "user";
     const delta = roundUsdt(Number(req.body?.delta) || 0);
-    if (!email || delta === 0) {
+    if (!email || !Number.isFinite(delta) || delta === 0) {
       res.status(400).json({ status: "error", message: "Enter a valid email and non-zero amount." });
       return;
     }
 
-    const { data: existing } = await adminClient
+    const { data: existingRows, error: selectErr } = await adminClient
       .from("wallets")
-      .select("balance")
-      .eq("email", email)
-      .maybeSingle();
-    const curBal = Number(existing?.balance) || 0;
-    const nextBalance = Math.max(0, roundUsdt(curBal + delta));
+      .select("email, username, balance")
+      .ilike("email", email)
+      .limit(1);
+    if (selectErr) {
+      res.status(502).json({
+        status: "error",
+        message: `Could not read wallet: ${selectErr.message}`,
+      });
+      return;
+    }
 
-    const { error } = await adminClient
-      .from("wallets")
-      .upsert({ email, username, balance: nextBalance, updated_at: new Date().toISOString() });
-    if (error) {
-      res.status(502).json({ status: "error", message: error.message });
+    const existing = Array.isArray(existingRows) ? existingRows[0] : null;
+    const targetEmail = existing?.email ? String(existing.email) : email;
+    const targetUsername =
+      username || (typeof existing?.username === "string" && existing.username) || email.split("@")[0];
+    const curBal = existing ? roundUsdt(Number(existing.balance) || 0) : 0;
+    const nextBalance = Math.max(0, roundUsdt(curBal + delta));
+    const nowIso = new Date().toISOString();
+
+    let writeError: { message: string } | null = null;
+    if (existing) {
+      const upd = await adminClient
+        .from("wallets")
+        .update({ username: targetUsername, balance: nextBalance, updated_at: nowIso })
+        .eq("email", targetEmail);
+      writeError = upd.error;
+      if (writeError && /updated_at/i.test(writeError.message)) {
+        const retry = await adminClient
+          .from("wallets")
+          .update({ username: targetUsername, balance: nextBalance })
+          .eq("email", targetEmail);
+        writeError = retry.error;
+      }
+    } else {
+      const ins = await adminClient
+        .from("wallets")
+        .insert({ email: targetEmail, username: targetUsername, balance: nextBalance, updated_at: nowIso });
+      writeError = ins.error;
+      if (writeError && /updated_at/i.test(writeError.message)) {
+        const retry = await adminClient
+          .from("wallets")
+          .insert({ email: targetEmail, username: targetUsername, balance: nextBalance });
+        writeError = retry.error;
+      } else if (writeError && /duplicate key/i.test(writeError.message)) {
+        const retry = await adminClient
+          .from("wallets")
+          .update({ username: targetUsername, balance: nextBalance })
+          .ilike("email", targetEmail);
+        writeError = retry.error;
+      }
+    }
+
+    if (writeError) {
+      res.status(502).json({
+        status: "error",
+        message: `Could not update wallet: ${writeError.message}`,
+      });
       return;
     }
 
     recordAuditEvent(
       "admin",
       "WALLET_ADJUST",
-      `${username}: ${delta >= 0 ? "+" : ""}$${delta.toFixed(2)} → $${nextBalance.toFixed(2)}`,
+      `${targetUsername}: ${delta >= 0 ? "+" : ""}$${delta.toFixed(2)} → $${nextBalance.toFixed(2)}`,
     );
     await persistAppSettingsToSupabase();
     const snapshot = await computeAdminBalanceSnapshot();
     res.json({
       status: "success",
+      email: targetEmail.toLowerCase(),
       balance: nextBalance,
       adminBalance: snapshot.availableAdminUsdt,
     });

@@ -141,6 +141,7 @@ export function AdminPanelView({
   const [confirmBanUserId, setConfirmBanUserId] = useState<string | null>(null);
   const [confirmRejectId, setConfirmRejectId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [walletFeedback, setWalletFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   const [maxQtyInput, setMaxQtyInput] = useState("5");
   const [maxSpendInput, setMaxSpendInput] = useState("10");
@@ -326,6 +327,80 @@ export function AdminPanelView({
     }
   };
 
+  const applyLocalWalletBalance = (email: string, username: string, nextBalance: number) => {
+    const key = email.toLowerCase();
+    const nowIso = new Date().toISOString();
+    setSbWallets((prev) => {
+      const idx = prev.findIndex((w) => w.email.toLowerCase() === key);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], balance: nextBalance, updated_at: nowIso };
+        return next;
+      }
+      return [{ email: key, username, balance: nextBalance, updated_at: nowIso }, ...prev];
+    });
+    setSbUsers((prev) =>
+      prev.map((u) => (u.email.toLowerCase() === key ? { ...u, balance: nextBalance } : u)),
+    );
+  };
+
+  const adjustWalletViaSupabaseRls = async (
+    item: { email: string; username: string },
+    delta: number,
+  ): Promise<{ ok: true; balance: number } | { ok: false; message: string }> => {
+    const client = await ensureSupabaseClient();
+    if (!client) {
+      return { ok: false, message: "Supabase client is not configured." };
+    }
+    const emailLower = item.email.trim().toLowerCase();
+    const { data: rows, error: selErr } = await client
+      .from("wallets")
+      .select("email, username, balance")
+      .ilike("email", emailLower)
+      .limit(1);
+    if (selErr) {
+      if (isMissingWalletsTableError(selErr)) setSbNeedsSetup(true);
+      return { ok: false, message: selErr.message };
+    }
+    const existing = Array.isArray(rows) ? rows[0] : null;
+    const targetEmail = existing?.email ? String(existing.email) : emailLower;
+    const curBal = existing ? Math.round((Number(existing.balance) || 0) * 100) / 100 : 0;
+    const nextBalance = Math.max(0, Math.round((curBal + delta) * 100) / 100);
+    const nowIso = new Date().toISOString();
+
+    let writeErr: { message: string } | null = null;
+    if (existing) {
+      const r = await client
+        .from("wallets")
+        .update({ username: item.username, balance: nextBalance, updated_at: nowIso })
+        .eq("email", targetEmail);
+      writeErr = r.error;
+      if (writeErr && /updated_at/i.test(writeErr.message)) {
+        const retry = await client
+          .from("wallets")
+          .update({ username: item.username, balance: nextBalance })
+          .eq("email", targetEmail);
+        writeErr = retry.error;
+      }
+    } else {
+      const r = await client
+        .from("wallets")
+        .insert({ email: targetEmail, username: item.username, balance: nextBalance, updated_at: nowIso });
+      writeErr = r.error;
+      if (writeErr && /updated_at/i.test(writeErr.message)) {
+        const retry = await client
+          .from("wallets")
+          .insert({ email: targetEmail, username: item.username, balance: nextBalance });
+        writeErr = retry.error;
+      }
+    }
+    if (writeErr) {
+      if (isMissingWalletsTableError(writeErr)) setSbNeedsSetup(true);
+      return { ok: false, message: writeErr.message };
+    }
+    return { ok: true, balance: nextBalance };
+  };
+
   const handleAdjustWallet = async (
     item: { email: string; username: string },
     delta: number,
@@ -334,6 +409,7 @@ export function AdminPanelView({
     setBusyUserId(item.email);
     setSbError(null);
     setActionNotice(null);
+    setWalletFeedback(null);
     try {
       const res = await fetch("/api/admin/wallets/adjust", {
         method: "POST",
@@ -343,20 +419,48 @@ export function AdminPanelView({
         },
         body: JSON.stringify({ email: item.email, username: item.username, delta }),
       });
+      if (res.status === 401) {
+        const err = await parseJsonSafe<{ message?: string }>(res);
+        onUnauthorized(err?.message);
+        return;
+      }
       const data = await parseJsonSafe<{
         status: string;
+        code?: string;
         balance?: number;
         adminBalance?: number;
         message?: string;
       }>(res);
-      if (!res.ok || data?.status !== "success") {
-        setSbError(data?.message ?? "Could not adjust customer wallet.");
+
+      let confirmedBalance: number | null = null;
+      if (res.ok && data?.status === "success" && typeof data.balance === "number") {
+        confirmedBalance = data.balance;
+        if (typeof data.adminBalance === "number") onBalanceChanged?.(data.adminBalance);
+      } else if (res.status === 503 || data?.code === "MISSING_SERVICE_KEY") {
+        const rlsRes = await adjustWalletViaSupabaseRls(item, delta);
+        if (!rlsRes.ok) {
+          setSbError(rlsRes.message);
+          setWalletFeedback({ kind: "error", text: `Could not update wallet: ${rlsRes.message}` });
+          return;
+        }
+        confirmedBalance = rlsRes.balance;
+      } else {
+        const msg = data?.message ?? `Could not adjust customer wallet (HTTP ${res.status}).`;
+        setSbError(msg);
+        setWalletFeedback({ kind: "error", text: msg });
         return;
       }
+
       setCreditAmounts((prev) => ({ ...prev, [item.email]: "" }));
-      if (typeof data.adminBalance === "number") onBalanceChanged?.(data.adminBalance);
-      setActionNotice(`Updated "${item.username}" wallet to $${Number(data.balance ?? 0).toFixed(2)} USDT.`);
-      await loadOverview();
+      applyLocalWalletBalance(item.email, item.username, confirmedBalance);
+      const okMsg = `Updated "${item.username}" wallet to $${confirmedBalance.toFixed(2)} USDT.`;
+      setActionNotice(okMsg);
+      setWalletFeedback({ kind: "ok", text: okMsg });
+      void loadOverview();
+    } catch {
+      const msg = "Network error while updating wallet balance.";
+      setSbError(msg);
+      setWalletFeedback({ kind: "error", text: msg });
     } finally {
       setBusyUserId(null);
     }
@@ -1030,6 +1134,17 @@ export function AdminPanelView({
 
         <div className="lg:col-span-8 bg-[#0E071B] border border-fuchsia-500/30 rounded-2xl p-4 sm:p-5 space-y-3">
           <h3 className="text-sm font-semibold text-white">Customer Accounts & Wallets</h3>
+          {walletFeedback && (
+            <div
+              className={`rounded-xl px-3 py-2 text-xs border ${
+                walletFeedback.kind === "ok"
+                  ? "bg-emerald-950/60 border-emerald-500/40 text-emerald-200"
+                  : "bg-red-950/60 border-red-500/40 text-red-200"
+              }`}
+            >
+              {walletFeedback.text}
+            </div>
+          )}
           {mergedCustomers.length === 0 ? (
             <div className="py-6 text-center border border-dashed border-fuchsia-500/20 rounded-xl text-xs text-slate-400">
               No customer accounts loaded yet.
@@ -1055,7 +1170,7 @@ export function AdminPanelView({
                         type="button"
                         disabled={busyUserId === c.email}
                         onClick={() => void handleAdjustWallet(c, 5)}
-                        className="px-2 py-1 text-[11px] bg-[#1B1033] text-white rounded-lg cursor-pointer"
+                        className="px-2 py-1 text-[11px] bg-[#1B1033] hover:bg-[#2A194F] text-white rounded-lg cursor-pointer disabled:opacity-40"
                       >
                         +5
                       </button>
@@ -1063,12 +1178,13 @@ export function AdminPanelView({
                         type="button"
                         disabled={busyUserId === c.email}
                         onClick={() => void handleAdjustWallet(c, 25)}
-                        className="px-2 py-1 text-[11px] bg-[#1B1033] text-white rounded-lg cursor-pointer"
+                        className="px-2 py-1 text-[11px] bg-[#1B1033] hover:bg-[#2A194F] text-white rounded-lg cursor-pointer disabled:opacity-40"
                       >
                         +25
                       </button>
                       <input
                         type="number"
+                        min="0"
                         step="0.01"
                         value={creditAmounts[c.email] ?? ""}
                         onChange={(e) =>
@@ -1079,17 +1195,19 @@ export function AdminPanelView({
                       />
                       <button
                         type="button"
-                        disabled={!Number.isFinite(customVal) || customVal <= 0}
+                        title="Add USDT"
+                        disabled={busyUserId === c.email || !Number.isFinite(customVal) || customVal <= 0}
                         onClick={() => void handleAdjustWallet(c, customVal)}
-                        className="p-1 bg-emerald-700 text-white rounded-lg cursor-pointer disabled:opacity-40"
+                        className="p-1 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg cursor-pointer disabled:opacity-40"
                       >
                         <Plus className="w-3 h-3" />
                       </button>
                       <button
                         type="button"
-                        disabled={!Number.isFinite(customVal) || customVal <= 0}
+                        title="Deduct USDT"
+                        disabled={busyUserId === c.email || !Number.isFinite(customVal) || customVal <= 0}
                         onClick={() => void handleAdjustWallet(c, -customVal)}
-                        className="p-1 bg-amber-700 text-white rounded-lg cursor-pointer disabled:opacity-40"
+                        className="p-1 bg-amber-700 hover:bg-amber-600 text-white rounded-lg cursor-pointer disabled:opacity-40"
                       >
                         <Minus className="w-3 h-3" />
                       </button>
