@@ -248,13 +248,13 @@ export function KeyGeneratorView({
       {/* Diagonal username watermark (500 instances, non-blocking) */}
       <div
         aria-hidden="true"
-        className="fixed inset-0 z-40 pointer-events-none select-none overflow-hidden flex items-center justify-center"
+        className="fixed inset-0 z-40 pointer-events-none select-none overflow-hidden flex items-center justify-center opacity-25"
       >
-        <div className="w-[150vw] h-[150vh] shrink-0 -rotate-24 grid grid-cols-10 sm:grid-cols-[repeat(20,minmax(0,1fr))] content-center justify-items-center gap-x-2 gap-y-4">
+        <div className="w-[140vw] h-[140vh] shrink-0 -rotate-24 grid grid-cols-10 sm:grid-cols-[repeat(20,minmax(0,1fr))] content-center justify-items-center gap-x-2 gap-y-5">
           {WATERMARK_ITEMS.map((i) => (
             <span
               key={i}
-              className="font-mono text-[11px] sm:text-xs font-semibold tracking-wider text-fuchsia-200/15 whitespace-nowrap"
+              className="font-mono text-xs font-bold tracking-wider text-fuchsia-200 whitespace-nowrap"
             >
               {watermarkText}
             </span>
