@@ -1,188 +1,312 @@
-import "dotenv/config";
 import crypto from "node:crypto";
-import express from "express";
-import type { NextFunction, Request, Response } from "express";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type {
   AdminProductItem,
   BalanceResponse,
   BuyResponse,
   CatalogProduct,
   CatalogResponse,
-  CustomerSummary,
   DeliveredOrder,
 } from "./src/types/reseller.js";
 
-const MSW_ENDPOINT = "https://mswpannel.shop/api/reseller_v1.php";
-const fallbackSecretSeed = [
-  process.env.MSW_API_KEY?.trim() ?? "",
-  process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "",
-  process.env.SUPABASE_SECRET_KEY?.trim() ?? "",
-]
-  .filter(Boolean)
-  .join(":");
-const SESSION_SECRET =
-  process.env.SESSION_SECRET?.trim() ||
-  (fallbackSecretSeed
-    ? crypto.createHmac("sha256", fallbackSecretSeed).update("rezzex-session-v1").digest("hex")
-    : crypto.randomBytes(32).toString("hex"));
-const ENV_PASSCODE_SALT = crypto.randomBytes(16).toString("hex");
+const ADMINSHOPS_BASE_URL = "https://adminshops.com/api/v1";
+const CATALOG_CACHE_TTL_MS = 60_000;
+const LOGIN_SESSION_TTL_MS = 5 * 60 * 1000;
+const ORDER_RETENTION_DAYS = 45;
+const ORDER_RETENTION_MS = ORDER_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const ADMIN_OTP_TTL_MS = 5 * 60 * 1000;
+const ADMIN_OTP_MAX_ATTEMPTS = 5;
+const DEFAULT_AUTH_DOMAIN = "rezzex.top";
+let upstreamUsdRateCache = 50;
 
-interface CustomerRecord {
-  username: string;
-  salt: string;
-  passwordHash: string;
-  balance: number; // stored in USDT
-  createdAt: string;
-}
+// Supabase authentication is strictly enforced on all protected routes.
+const DISABLE_LOGIN_BYPASS = false;
 
-interface AuthenticatedRequest extends Request {
-  sessionUser?: {
-    username: string;
-    role: "customer" | "admin";
-    jti: string;
-    balance?: number;
-    email?: string;
-    token?: string;
-    sessionExpiresAt?: number | null;
-  };
-}
+const ADMIN_EMAILS = new Set([
+  "atulay@rezzex.top",
+  "sunitakumari827168@gmail.com",
+]);
 
-const LOGIN_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const RESERVED_PUBLIC_USERNAMES = new Set([
+  "atulay",
+  "admin",
+  "administrator",
+  "root",
+  "owner",
+  "system",
+  "support",
+  "rezzex",
+  "staff",
+  "moderator",
+]);
 
-const customers = new Map<string, CustomerRecord>();
-const orderLedger: DeliveredOrder[] = [];
-const revokedTokenIds = new Set<string>();
-const hiddenProductIds = new Set<number>();
-const restoredProductIds = new Set<number>();
-
-const ADMIN_SCRYPT_DIGESTS: ReadonlyArray<{ salt: string; hash: string }> = [
-  {
-    salt: "ffd47874a42bdd40e2adeb20ba7de587",
-    hash: "bb74f5cffedbb42fb872aaa938e45c7b5d9aeae943b0d47b461378a67aecf4009298958d39ba9d3c690b0421ddf92ba9c78920ab7f15318f0cd3e558ce2bf08b",
-  },
-  {
-    salt: "494ce6825804b22d8484e4d024a0f631",
-    hash: "89e8e6b0c5fc55c04d37589bcb6910e5a7284c011c0c41dc5dbfd5a9b891657594ba99f3b68604103cb516fe96c017b81051dd3db7b8609369531253187224e1",
-  },
-];
+const revokedTokens = new Set<string>();
+const sessionWindowByTokenHash = new Map<string, number>();
 
 let catalogCache: { expiresAt: number; products: CatalogProduct[] } | null = null;
-const ADMIN_BALANCE_MULTIPLIER = 4;
-let rateMultiplier = 4;
-let markupPercent = 0;
+let rateMultiplier = 1;
+let markupPercent = 20;
 let inrPerUsdt = 100;
 let storefrontEnabled = true;
+const hiddenProductIds = new Set<number>();
+const restoredProductIds = new Set<number>();
+const orderLedger: DeliveredOrder[] = [];
+let appSettingsLastLoadedAt = 0;
+const APP_SETTINGS_CACHE_TTL_MS = 10_000;
+const PURCHASE_COOLDOWN_MS = 3_000;
+const lastPurchaseAttemptByUser = new Map<string, number>();
 
-function getMswApiKey(): string {
-  return (process.env.MSW_API_KEY ?? "").trim();
+let purchasesLocked = false;
+let maxKeysPerOrder = 5;
+let maxOrderUsdt = 10;
+
+interface AdminAuditEntry {
+  id: string;
+  at: string;
+  actor: string;
+  action: string;
+  detail: string;
 }
 
-function getAdminUsername(): string {
-  return (process.env.ADMIN_USERNAME ?? "ATULAY").trim() || "ATULAY";
+const adminAuditLog: AdminAuditEntry[] = [];
+
+function recordAuditEvent(actor: string, action: string, detail: string): void {
+  adminAuditLog.unshift({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    at: new Date().toISOString(),
+    actor: actor || "admin",
+    action,
+    detail: detail.slice(0, 180),
+  });
+  if (adminAuditLog.length > 30) adminAuditLog.length = 30;
 }
 
-function getEnvAdminPasscode(): string {
-  return (process.env.ADMIN_PASSCODE ?? "").trim();
+interface PersistedAppSettings {
+  rateMultiplier: number;
+  markupPercent: number;
+  inrPerUsdt: number;
+  storefrontEnabled: boolean;
+  hiddenProductIds: number[];
+  restoredProductIds: number[];
+  purchasesLocked?: boolean;
+  maxKeysPerOrder?: number;
+  maxOrderUsdt?: number;
+  auditLog?: AdminAuditEntry[];
+  registration?: {
+    feeInr: number;
+    bonusUsdt: number;
+    upiId: string;
+    upiName: string;
+  } | null;
 }
 
-function hashSecret(value: string, salt = crypto.randomBytes(16).toString("hex")): { salt: string; hash: string } {
-  const hash = crypto.scryptSync(value, salt, 64).toString("hex");
-  return { salt, hash };
+async function hydrateAppSettingsFromSupabase(force = false): Promise<void> {
+  if (!force && Date.now() - appSettingsLastLoadedAt < APP_SETTINGS_CACHE_TTL_MS) return;
+  const adminClient = createSupabaseAdminClient();
+  if (!adminClient) return;
+  appSettingsLastLoadedAt = Date.now();
+  try {
+    const { data, error } = await adminClient
+      .from("app_settings")
+      .select("config")
+      .eq("id", "global")
+      .maybeSingle();
+    if (error || !data?.config || typeof data.config !== "object") return;
+    const cfg = data.config as Partial<PersistedAppSettings>;
+    if (typeof cfg.rateMultiplier === "number" && Number.isFinite(cfg.rateMultiplier) && cfg.rateMultiplier >= 0.1) {
+      rateMultiplier = Math.round(cfg.rateMultiplier * 100) / 100;
+    }
+    if (typeof cfg.markupPercent === "number" && Number.isFinite(cfg.markupPercent) && cfg.markupPercent >= 0) {
+      markupPercent = Math.round(cfg.markupPercent * 100) / 100;
+    }
+    if (typeof cfg.inrPerUsdt === "number" && Number.isFinite(cfg.inrPerUsdt) && cfg.inrPerUsdt >= 1) {
+      inrPerUsdt = Math.round(cfg.inrPerUsdt * 100) / 100;
+    }
+    if (typeof cfg.storefrontEnabled === "boolean") {
+      storefrontEnabled = cfg.storefrontEnabled;
+    }
+    if (Array.isArray(cfg.hiddenProductIds)) {
+      hiddenProductIds.clear();
+      for (const id of cfg.hiddenProductIds) {
+        const n = Number(id);
+        if (Number.isInteger(n) && n > 0) hiddenProductIds.add(n);
+      }
+    }
+    if (Array.isArray(cfg.restoredProductIds)) {
+      restoredProductIds.clear();
+      for (const id of cfg.restoredProductIds) {
+        const n = Number(id);
+        if (Number.isInteger(n) && n > 0) restoredProductIds.add(n);
+      }
+    }
+    if (cfg.registration && typeof cfg.registration === "object") {
+      regSettingsOverride = {
+        feeInr: Math.max(1, Math.round(Number(cfg.registration.feeInr) || 250)),
+        bonusUsdt: Math.max(0, roundUsdt(Number(cfg.registration.bonusUsdt) || 10)),
+        upiId: typeof cfg.registration.upiId === "string" ? cfg.registration.upiId.trim() : "",
+        upiName:
+          (typeof cfg.registration.upiName === "string" && cfg.registration.upiName.trim()) ||
+          "REZZEX",
+      };
+    }
+    if (typeof cfg.purchasesLocked === "boolean") {
+      purchasesLocked = cfg.purchasesLocked;
+    }
+    if (typeof cfg.maxKeysPerOrder === "number" && Number.isFinite(cfg.maxKeysPerOrder)) {
+      maxKeysPerOrder = Math.max(1, Math.min(50, Math.floor(cfg.maxKeysPerOrder)));
+    }
+    if (typeof cfg.maxOrderUsdt === "number" && Number.isFinite(cfg.maxOrderUsdt)) {
+      maxOrderUsdt = Math.max(1, Math.min(500, roundUsdt(cfg.maxOrderUsdt)));
+    }
+    if (Array.isArray(cfg.auditLog) && adminAuditLog.length === 0) {
+      adminAuditLog.push(...cfg.auditLog.slice(0, 30));
+    }
+  } catch {
+    // Non-fatal fallback to in-memory settings
+  }
 }
 
-function verifySecret(candidate: string, salt: string, expectedHex: string): boolean {
-  const candidateBuf = crypto.scryptSync(candidate, salt, 64);
-  const expectedBuf = Buffer.from(expectedHex, "hex");
-  return candidateBuf.length === expectedBuf.length && crypto.timingSafeEqual(candidateBuf, expectedBuf);
+async function persistAppSettingsToSupabase(): Promise<boolean> {
+  const adminClient = createSupabaseAdminClient();
+  if (!adminClient) return false;
+  appSettingsLastLoadedAt = Date.now();
+  const payload: PersistedAppSettings = {
+    rateMultiplier,
+    markupPercent,
+    inrPerUsdt,
+    storefrontEnabled,
+    hiddenProductIds: Array.from(hiddenProductIds),
+    restoredProductIds: Array.from(restoredProductIds),
+    purchasesLocked,
+    maxKeysPerOrder,
+    maxOrderUsdt,
+    auditLog: adminAuditLog.slice(0, 30),
+    registration: regSettingsOverride,
+  };
+  try {
+    const { error } = await adminClient.from("app_settings").upsert({
+      id: "global",
+      config: payload,
+      updated_at: new Date().toISOString(),
+    });
+    return !error;
+  } catch {
+    return false;
+  }
 }
 
-function verifyAdminPassword(candidate: string): boolean {
-  if (!candidate) return false;
-  const envPasscode = getEnvAdminPasscode();
-  if (envPasscode) {
-    const candidateBuf = crypto.scryptSync(candidate, ENV_PASSCODE_SALT, 64);
-    const expectedBuf = crypto.scryptSync(envPasscode, ENV_PASSCODE_SALT, 64);
-    if (crypto.timingSafeEqual(candidateBuf, expectedBuf)) {
-      return true;
+function getOrderCutoffIso(): string {
+  return new Date(Date.now() - ORDER_RETENTION_MS).toISOString();
+}
+
+function pruneOrdersToRetention(orders: DeliveredOrder[]): DeliveredOrder[] {
+  const cutoffMs = Date.now() - ORDER_RETENTION_MS;
+  const byId = new Map<string, DeliveredOrder>();
+  for (const order of orders) {
+    const ts = Date.parse(order.created_at);
+    if (!Number.isFinite(ts) || ts < cutoffMs) continue;
+    const key = order.order_id || order.id;
+    if (!byId.has(key)) byId.set(key, order);
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+  );
+}
+
+async function persistOrderToSupabase(order: DeliveredOrder, ownerEmail: string): Promise<void> {
+  const adminClient = createSupabaseAdminClient();
+  if (!adminClient) return;
+  try {
+    await adminClient.from("license_orders").upsert({
+      order_id: order.order_id,
+      product_id: order.product_id,
+      product_name: order.product_name,
+      duration: order.duration,
+      quantity: order.quantity,
+      android_id: order.android_id ?? null,
+      key: order.key,
+      keys: order.keys,
+      unit_price: order.unit_price,
+      total_price: order.total_price,
+      owner_username: order.owner_username,
+      owner_email: ownerEmail.toLowerCase(),
+      source: order.source,
+      created_at: order.created_at,
+    });
+  } catch {
+    // Non-fatal if license_orders table has not been created yet
+  }
+}
+
+async function loadOrdersWithRetention(user?: SessionUser): Promise<DeliveredOrder[]> {
+  const cutoffIso = getOrderCutoffIso();
+  const prunedMemory = pruneOrdersToRetention(orderLedger);
+  orderLedger.length = 0;
+  orderLedger.push(...prunedMemory.slice(0, 2000));
+
+  let dbOrders: DeliveredOrder[] = [];
+  const adminClient = createSupabaseAdminClient();
+  if (adminClient) {
+    try {
+      await adminClient.from("license_orders").delete().lt("created_at", cutoffIso);
+      let query = adminClient
+        .from("license_orders")
+        .select(
+          "order_id, product_id, product_name, duration, quantity, android_id, key, keys, unit_price, total_price, owner_username, source, created_at",
+        )
+        .gte("created_at", cutoffIso)
+        .order("created_at", { ascending: false })
+        .limit(2000);
+      if (user && user.role !== "admin") {
+        query = query.ilike("owner_username", user.username);
+      }
+      const { data, error } = await query;
+      if (!error && Array.isArray(data)) {
+        dbOrders = data.map((row) => ({
+          id: String(row.order_id),
+          order_id: String(row.order_id),
+          product_id: Number(row.product_id) || 0,
+          product_name: String(row.product_name ?? ""),
+          duration: String(row.duration ?? ""),
+          quantity: Number(row.quantity) || 1,
+          android_id: typeof row.android_id === "string" && row.android_id ? row.android_id : undefined,
+          key: String(row.key ?? ""),
+          keys: Array.isArray(row.keys) ? row.keys.map(String) : row.key ? [String(row.key)] : [],
+          unit_price: Number(row.unit_price) || 0,
+          total_price: Number(row.total_price) || 0,
+          owner_username: String(row.owner_username ?? ""),
+          source: row.source === "admin" ? "admin" : "customer",
+          created_at: String(row.created_at ?? new Date().toISOString()),
+        }));
+      }
+    } catch {
+      // Fall back to in-memory ledger if table is unavailable
     }
   }
-  return ADMIN_SCRYPT_DIGESTS.some((entry) => verifySecret(candidate, entry.salt, entry.hash));
+
+  const memFiltered =
+    user && user.role !== "admin"
+      ? orderLedger.filter((o) => o.owner_username.toLowerCase() === user.username.toLowerCase())
+      : orderLedger;
+
+  return pruneOrdersToRetention([...dbOrders, ...memFiltered]);
 }
 
-function signPayload(payload: Record<string, unknown>): string {
-  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sigB64 = crypto.createHmac("sha256", SESSION_SECRET).update(payloadB64).digest("base64url");
-  return `${payloadB64}.${sigB64}`;
+// Optional in-memory registration settings override (also env fallback)
+let regSettingsOverride: {
+  feeInr: number;
+  bonusUsdt: number;
+  upiId: string;
+  upiName: string;
+} | null = null;
+
+function getResellerApiKey(): string {
+  return (process.env.ADMINSHOPS_API_KEY ?? "").trim();
 }
 
-function verifySignedPayload<T>(token: string): T | null {
-  const dotIdx = token.indexOf(".");
-  if (dotIdx <= 0) return null;
-
-  const payloadB64 = token.slice(0, dotIdx);
-  const sigB64 = token.slice(dotIdx + 1);
-  if (!payloadB64 || !sigB64) return null;
-
-  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payloadB64).digest("base64url");
-  const providedBuf = Buffer.from(sigB64, "utf8");
-  const expectedBuf = Buffer.from(expectedSig, "utf8");
-  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as T;
-  } catch {
-    return null;
-  }
-}
-
-function createSessionToken(username: string, role: "customer" | "admin"): string {
-  return signPayload({
-    typ: "session",
-    sub: username,
-    role,
-    jti: crypto.randomUUID(),
-    exp: Date.now() + LOGIN_SESSION_TTL_MS,
-  });
-}
-
-function verifySessionToken(
-  token: string,
-): { username: string; role: "customer" | "admin"; jti: string; sessionExpiresAt: number } | null {
-  const parsed = verifySignedPayload<{
-    typ?: unknown;
-    sub?: unknown;
-    role?: unknown;
-    jti?: unknown;
-    exp?: unknown;
-  }>(token);
-
-  if (
-    !parsed ||
-    parsed.typ !== "session" ||
-    typeof parsed.sub !== "string" ||
-    (parsed.role !== "customer" && parsed.role !== "admin") ||
-    typeof parsed.jti !== "string" ||
-    typeof parsed.exp !== "number" ||
-    parsed.exp <= Date.now() ||
-    revokedTokenIds.has(parsed.jti)
-  ) {
-    return null;
-  }
-  return { username: parsed.sub, role: parsed.role, jti: parsed.jti, sessionExpiresAt: parsed.exp };
-}
-
-function extractBearerToken(req: Request): string {
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
-    return "";
-  }
-  return authHeader.slice(7).trim();
-}
-
-function getSupabaseServerConfig(): { supabaseUrl: string; supabaseAnonKey: string } {
-  const supabaseUrl = (
+function getSupabaseUrl(): string {
+  return (
     process.env.VITE_SUPABASE_URL ??
     process.env.SUPABASE_URL ??
     process.env.NEXT_PUBLIC_SUPABASE_URL ??
@@ -190,499 +314,333 @@ function getSupabaseServerConfig(): { supabaseUrl: string; supabaseAnonKey: stri
   )
     .trim()
     .replace(/\/+$/, "");
+}
 
-  const supabaseAnonKey = (
+function getSupabaseAnonKey(): string {
+  return (
     process.env.VITE_SUPABASE_ANON_KEY ??
     process.env.SUPABASE_ANON_KEY ??
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ??
     process.env.VITE_SUPABASE_PUBLISHABLE_KEY ??
     process.env.SUPABASE_PUBLISHABLE_KEY ??
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ??
     ""
   ).trim();
-
-  return { supabaseUrl, supabaseAnonKey };
 }
 
 function getSupabaseServiceRoleKey(): string {
-  return (
-    process.env.SUPABASE_SERVICE_ROLE_KEY ??
-    process.env.SUPABASE_SECRET_KEY ??
-    ""
-  ).trim();
+  return (process.env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
 }
 
-function buildSupabaseServiceHeaders(
-  serviceKey: string,
-  extra: Record<string, string> = {},
-): Record<string, string> {
-  const headers: Record<string, string> = {
-    apikey: serviceKey,
-    ...extra,
-  };
-  if (!serviceKey.startsWith("sb_secret_")) {
-    headers.Authorization = `Bearer ${serviceKey}`;
-  }
-  return headers;
-}
-
-function getSupabaseAuthDomain(): string {
-  return (process.env.VITE_SUPABASE_AUTH_DOMAIN ?? "rezzex.local").trim() || "rezzex.local";
-}
-
-function resolveServerLoginEmail(identifier: string): string {
-  const cleaned = identifier.trim();
-  if (!cleaned) return "";
-  if (cleaned.includes("@")) return cleaned.toLowerCase();
-  return `${cleaned.toLowerCase()}@${getSupabaseAuthDomain()}`;
-}
-
-function isProtectedAdminAccount(
-  email?: string | null,
-  appMeta?: Record<string, unknown>,
-  userMeta?: Record<string, unknown>,
-): boolean {
-  const lowerEmail = (email ?? "").trim().toLowerCase();
-  const local = lowerEmail.includes("@") ? lowerEmail.split("@")[0] : lowerEmail;
-  const metaUser = typeof userMeta?.username === "string" ? userMeta.username.trim().toLowerCase() : "";
-  return (
-    appMeta?.role === "admin" ||
-    userMeta?.role === "admin" ||
-    local === "atulay" ||
-    local === getAdminUsername().toLowerCase() ||
-    metaUser === "atulay" ||
-    metaUser === getAdminUsername().toLowerCase()
-  );
-}
-
-interface SupabaseAdminUserRecord {
-  id: string;
-  email: string;
-  username: string;
-  role: "admin" | "customer";
-  balance: number;
-  banned: boolean;
-  banned_until?: string | null;
-  telegram_chat_id?: string | null;
-  created_at: string;
-  last_sign_in_at?: string | null;
-}
-
-interface RawSupabaseAdminUser {
-  id?: string;
-  email?: string;
-  created_at?: string;
-  last_sign_in_at?: string | null;
-  banned_until?: string | null;
-  app_metadata?: Record<string, unknown>;
-  user_metadata?: Record<string, unknown>;
-}
-
-interface PendingOtpMetadata {
-  jti: string;
-  hash: string;
-  exp: number;
-  attempts: number;
-  sentAt: number;
-}
-
-interface EncryptedOtpChallengePayload {
-  jti: string;
-  userId: string;
-  email: string;
-  chatId: string;
-  otpHash: string;
-  exp: number;
-  sentAt: number;
-  session: Record<string, unknown>;
-}
-
-const inMemoryOtpState = new Map<string, { attempts: number; consumed: boolean }>();
-const fallbackTelegramChatIds = new Map<string, string>();
-const inMemoryLoginSessionExpiries = new Map<string, number>();
-
-function decodeJwtIssuedAtMs(jwt: string): number | null {
-  const parts = jwt.split(".");
-  if (parts.length !== 3 || !parts[1]) return null;
-  try {
-    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as {
-      iat?: unknown;
-    };
-    return typeof payload.iat === "number" && Number.isFinite(payload.iat)
-      ? payload.iat * 1000
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-async function stampLoginSessionExpiry(
-  userId: string,
-  supabaseUrl: string,
-  serviceKey: string,
-  existingAppMeta: Record<string, unknown>,
-  extraAppMeta: Record<string, unknown> = {},
-): Promise<number> {
-  const expiresAt = Date.now() + LOGIN_SESSION_TTL_MS;
-  inMemoryLoginSessionExpiries.set(userId, expiresAt);
-  if (supabaseUrl && serviceKey) {
-    await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-      method: "PUT",
-      headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        app_metadata: {
-          ...existingAppMeta,
-          ...extraAppMeta,
-          login_session_expires_at: expiresAt,
-        },
-      }),
-    }).catch(() => null);
-  }
-  return expiresAt;
+function getAuthDomain(): string {
+  return (process.env.VITE_SUPABASE_AUTH_DOMAIN ?? DEFAULT_AUTH_DOMAIN).trim().toLowerCase();
 }
 
 function getTelegramBotToken(): string {
   return (process.env.TELEGRAM_BOT_TOKEN ?? "").trim();
 }
 
-function isValidTelegramChatId(value: string): boolean {
-  return /^-?\d{5,20}$/.test(value.trim());
-}
-
 function getAdminEnvTelegramChatId(): string {
-  const val = (process.env.ADMIN_TELEGRAM_CHAT_ID ?? "").trim();
-  return val && isValidTelegramChatId(val) ? val : "";
+  return (process.env.ADMIN_TELEGRAM_CHAT_ID ?? "").trim();
 }
 
-function maskTelegramChatId(chatId: string): string {
-  const cleaned = chatId.trim();
-  if (cleaned.length <= 4) return "••••";
-  return `${"•".repeat(Math.min(6, cleaned.length - 4))}${cleaned.slice(-4)}`;
+function getAdminPhoneNumber(): string {
+  return (process.env.ADMIN_PHONE_NUMBER ?? "").trim();
 }
 
-function getOtpAesKey(): Buffer {
-  return crypto.createHash("sha256").update(`rezzex-otp-aes-v1:${SESSION_SECRET}`).digest();
+function getFast2SmsApiKey(): string {
+  return (process.env.FAST2SMS_API_KEY ?? "").trim();
 }
 
-function hashOtpCode(challengeId: string, userId: string, otp: string): string {
-  return crypto
-    .createHmac("sha256", SESSION_SECRET)
-    .update(`otp:${challengeId}:${userId}:${otp}`)
-    .digest("hex");
+function getTwilioConfig() {
+  return {
+    sid: (process.env.TWILIO_ACCOUNT_SID ?? "").trim(),
+    token: (process.env.TWILIO_AUTH_TOKEN ?? "").trim(),
+    from: (process.env.TWILIO_FROM_NUMBER ?? "").trim(),
+  };
 }
 
-function verifyOtpHash(challengeId: string, userId: string, candidateOtp: string, expectedHex: string): boolean {
-  const candidateHex = hashOtpCode(challengeId, userId, candidateOtp);
-  const a = Buffer.from(candidateHex, "hex");
-  const b = Buffer.from(expectedHex, "hex");
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+function maskPhoneNumber(raw: string): string {
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length < 4) return "••••";
+  return `••••••${digits.slice(-4)}`;
 }
 
-function encryptOtpChallenge(payload: EncryptedOtpChallengePayload): string {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", getOtpAesKey(), iv);
-  const json = JSON.stringify(payload);
-  const encrypted = Buffer.concat([cipher.update(json, "utf8"), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
-}
-
-function decryptOtpChallenge(token: string): EncryptedOtpChallengePayload | null {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  try {
-    const iv = Buffer.from(parts[0], "base64url");
-    const tag = Buffer.from(parts[1], "base64url");
-    const encrypted = Buffer.from(parts[2], "base64url");
-    if (iv.length !== 12 || tag.length !== 16 || encrypted.length === 0) return null;
-
-    const decipher = crypto.createDecipheriv("aes-256-gcm", getOtpAesKey(), iv);
-    decipher.setAuthTag(tag);
-    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8");
-    const parsed = JSON.parse(decrypted) as EncryptedOtpChallengePayload;
-    if (
-      !parsed ||
-      typeof parsed.jti !== "string" ||
-      typeof parsed.userId !== "string" ||
-      typeof parsed.email !== "string" ||
-      typeof parsed.chatId !== "string" ||
-      typeof parsed.otpHash !== "string" ||
-      typeof parsed.exp !== "number" ||
-      !parsed.session
-    ) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
+function getAdminOtpStatus(fallbackTelegramChatId?: string): {
+  configured: boolean;
+  channel: "fast2sms" | "twilio" | "telegram" | null;
+  maskedTarget: string | null;
+} {
+  const phone = getAdminPhoneNumber();
+  const fast2smsKey = getFast2SmsApiKey();
+  if (fast2smsKey && phone.replace(/\D/g, "").length >= 10) {
+    return { configured: true, channel: "fast2sms", maskedTarget: maskPhoneNumber(phone) };
   }
-}
-
-async function callTelegramBotApi<T>(
-  botToken: string,
-  method: string,
-  body?: Record<string, unknown>,
-): Promise<{ ok: boolean; result?: T; message?: string }> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
-      method: body ? "POST" : "GET",
-      headers: body
-        ? { "Content-Type": "application/json", Accept: "application/json" }
-        : { Accept: "application/json" },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
-    });
-    const parsed = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      result?: T;
-      description?: string;
-    } | null;
-
-    if (!res.ok || !parsed?.ok) {
-      const desc = (parsed?.description ?? "").toLowerCase();
-      let friendly = "Telegram Bot API rejected the request.";
-      if (desc.includes("chat not found") || desc.includes("bot was blocked") || desc.includes("user is deactivated")) {
-        friendly =
-          "Telegram could not reach that Chat ID. Make sure the user opened the bot in Telegram and pressed /start first.";
-      } else if (desc.includes("unauthorized") || res.status === 401 || res.status === 404) {
-        friendly = "TELEGRAM_BOT_TOKEN is invalid. Check the bot token in your server environment variables.";
-      } else if (parsed?.description) {
-        friendly = `Telegram error: ${parsed.description}`;
-      }
-      return { ok: false, message: friendly };
-    }
-    return { ok: true, result: parsed.result };
-  } catch (err) {
-    const isAbort = err instanceof Error && err.name === "AbortError";
-    return {
-      ok: false,
-      message: isAbort
-        ? "Telegram Bot API request timed out."
-        : "Unable to reach Telegram Bot API from server.",
-    };
-  } finally {
-    clearTimeout(timeout);
+  const tw = getTwilioConfig();
+  if (tw.sid && tw.token && tw.from && phone.replace(/\D/g, "").length >= 10) {
+    return { configured: true, channel: "twilio", maskedTarget: maskPhoneNumber(phone) };
   }
+  const botToken = getTelegramBotToken();
+  const chatId = getAdminEnvTelegramChatId() || (fallbackTelegramChatId ?? "").trim();
+  if (botToken && chatId) {
+    return { configured: true, channel: "telegram", maskedTarget: `Chat ••••${chatId.slice(-4)}` };
+  }
+  return { configured: false, channel: null, maskedTarget: null };
 }
 
-function isUserCurrentlyBanned(bannedUntil?: string | null): boolean {
-  if (!bannedUntil) return false;
-  const ts = Date.parse(bannedUntil);
-  return Number.isFinite(ts) && ts > Date.now();
+interface PendingAdminOtpChallenge {
+  otpHash: string;
+  expiresAt: number;
+  attempts: number;
+  email: string;
+  username: string;
+  channel: "fast2sms" | "twilio" | "telegram";
+  session: { access_token: string; refresh_token: string };
 }
 
-async function fetchServerSupabaseWalletBalance(
-  email: string,
-  userToken: string,
-): Promise<number | null> {
-  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-  const normalized = email.trim().toLowerCase();
-  if (!supabaseUrl || !supabaseAnonKey || !normalized || !userToken) return null;
+const pendingAdminOtpChallenges = new Map<string, PendingAdminOtpChallenge>();
 
-  try {
-    const res = await fetch(
-      `${supabaseUrl}/rest/v1/wallets?email=ilike.${encodeURIComponent(normalized)}&select=balance&limit=1`,
-      {
+function hashOtp(otp: string): string {
+  return crypto.createHash("sha256").update(otp).digest("hex");
+}
+
+async function sendAdminLoginOtp(
+  otp: string,
+  fallbackTelegramChatId?: string,
+): Promise<
+  | { ok: true; channel: "fast2sms" | "twilio" | "telegram"; maskedTarget: string }
+  | { ok: false; message: string }
+> {
+  const phone = getAdminPhoneNumber();
+  const fast2smsKey = getFast2SmsApiKey();
+  if (fast2smsKey && phone.replace(/\D/g, "").length >= 10) {
+    const cleanDigits = phone.replace(/\D/g, "").slice(-10);
+    try {
+      const res = await fetch("https://www.fast2sms.com/dev/bulkV2", {
+        method: "POST",
         headers: {
-          Authorization: `Bearer ${userToken}`,
-          apikey: supabaseAnonKey,
-          Accept: "application/json",
+          authorization: fast2smsKey,
+          "Content-Type": "application/json",
         },
-      },
-    );
-    if (!res.ok) return null;
-    const rows = (await res.json()) as Array<{ balance?: unknown }>;
-    if (!Array.isArray(rows) || rows.length === 0) return null;
-    const num = Number(rows[0]?.balance);
-    return Number.isFinite(num) && num >= 0 ? roundUsdt(num) : null;
-  } catch {
-    return null;
-  }
-}
-
-async function checkServerSupabaseDeductRpcAvailable(userToken: string): Promise<boolean> {
-  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-  if (!supabaseUrl || !supabaseAnonKey || !userToken) return false;
-
-  try {
-    const res = await fetch(`${supabaseUrl}/rest/v1/rpc/deduct_my_wallet`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${userToken}`,
-        apikey: supabaseAnonKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ p_amount: 0 }),
-    });
-    if (res.status === 404) return false;
-    const text = (await res.text()).toLowerCase();
-    if (text.includes("pgrst202") || text.includes("could not find the function") || text.includes("does not exist")) {
-      return false;
+        body: JSON.stringify({
+          route: "otp",
+          variables_values: otp,
+          numbers: cleanDigits,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as { return?: boolean; message?: string | string[] } | null;
+      if (!res.ok || data?.return === false) {
+        const msg = Array.isArray(data?.message) ? data.message.join(", ") : data?.message;
+        return { ok: false, message: msg || `Fast2SMS returned HTTP ${res.status}.` };
+      }
+      return { ok: true, channel: "fast2sms", maskedTarget: maskPhoneNumber(phone) };
+    } catch {
+      return { ok: false, message: "Could not reach Fast2SMS to send OTP." };
     }
-    return true;
-  } catch {
-    return false;
   }
-}
 
-async function deductServerSupabaseWallet(
-  amount: number,
-  userToken: string,
-): Promise<number | null> {
-  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-  if (!supabaseUrl || !supabaseAnonKey || !userToken) return null;
-
-  try {
-    const res = await fetch(`${supabaseUrl}/rest/v1/rpc/deduct_my_wallet`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${userToken}`,
-        apikey: supabaseAnonKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ p_amount: amount }),
-    });
-    if (!res.ok) return null;
-    const raw = (await res.json()) as unknown;
-    const extracted = Array.isArray(raw)
-      ? (raw[0] as { deduct_my_wallet?: unknown } | undefined)?.deduct_my_wallet ?? raw[0]
-      : typeof raw === "object" && raw !== null
-        ? (raw as { deduct_my_wallet?: unknown }).deduct_my_wallet
-        : raw;
-    const nextBal = Number(extracted);
-    return Number.isFinite(nextBal) && nextBal >= 0 ? roundUsdt(nextBal) : null;
-  } catch {
-    return null;
-  }
-}
-
-type ResolvedSessionResult =
-  | {
-      status: "ok";
-      user: {
-        username: string;
-        role: "customer" | "admin";
-        jti: string;
-        balance?: number;
-        email?: string;
-        token?: string;
-        sessionExpiresAt?: number | null;
-      };
+  const tw = getTwilioConfig();
+  if (tw.sid && tw.token && tw.from && phone.replace(/\D/g, "").length >= 10) {
+    const toNumber = phone.startsWith("+") ? phone : `+91${phone.replace(/\D/g, "").slice(-10)}`;
+    try {
+      const auth = Buffer.from(`${tw.sid}:${tw.token}`).toString("base64");
+      const body = new URLSearchParams({
+        To: toNumber,
+        From: tw.from,
+        Body: `Your REZZEXLICENCEDASHBOARD admin login OTP is ${otp}. Valid for 5 minutes.`,
+      });
+      const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(tw.sid)}/Messages.json`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: body.toString(),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { message?: string } | null;
+        return { ok: false, message: err?.message || `Twilio returned HTTP ${res.status}.` };
+      }
+      return { ok: true, channel: "twilio", maskedTarget: maskPhoneNumber(toNumber) };
+    } catch {
+      return { ok: false, message: "Could not reach Twilio to send OTP." };
     }
+  }
+
+  const botToken = getTelegramBotToken();
+  const chatId = getAdminEnvTelegramChatId() || (fallbackTelegramChatId ?? "").trim();
+  if (botToken && chatId) {
+    const sent = await callTelegramBotApi(botToken, "sendMessage", {
+      chat_id: chatId,
+      text: `Admin Login OTP: ${otp}\nValid for 5 minutes. Do not share this code.`,
+    });
+    if (!sent.ok) {
+      return { ok: false, message: sent.message ?? "Could not send Telegram OTP." };
+    }
+    return { ok: true, channel: "telegram", maskedTarget: `Chat ••••${chatId.slice(-4)}` };
+  }
+
+  return { ok: false, message: "No SMS or Telegram OTP provider is configured." };
+}
+
+function getRegistrationSettings() {
+  if (regSettingsOverride) return regSettingsOverride;
+  return {
+    feeInr: 250,
+    bonusUsdt: 10,
+    upiId: (process.env.REGISTRATION_UPI_ID ?? "").trim(),
+    upiName: (process.env.REGISTRATION_UPI_NAME ?? "REZZEX").trim() || "REZZEX",
+  };
+}
+
+function resolveLoginEmail(identifier: string): string {
+  const clean = identifier.trim().toLowerCase();
+  if (!clean) return "";
+  if (clean.includes("@")) return clean;
+  return `${clean}@${getAuthDomain()}`;
+}
+
+function roundUsdt(amount: number): number {
+  return Math.round(amount * 100) / 100;
+}
+
+function tokenHash(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function extractBearerToken(req: Request): string {
+  const header = req.headers.authorization ?? "";
+  if (typeof header !== "string" || !header.startsWith("Bearer ")) return "";
+  return header.slice(7).trim();
+}
+
+function createSupabaseAnonClient(): SupabaseClient | null {
+  const url = getSupabaseUrl();
+  const key = getSupabaseAnonKey();
+  if (!url || !key) return null;
+  return createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
+}
+
+function createSupabaseAdminClient(): SupabaseClient | null {
+  const url = getSupabaseUrl();
+  const key = getSupabaseServiceRoleKey();
+  if (!url || !key) return null;
+  return createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
+}
+
+function isAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return ADMIN_EMAILS.has(email.trim().toLowerCase());
+}
+
+interface SessionUser {
+  id: string;
+  email: string;
+  username: string;
+  role: "admin" | "customer";
+  balance: number;
+  sessionExpiresAt: number;
+}
+
+interface AuthenticatedRequest extends Request {
+  sessionUser?: SessionUser;
+}
+
+async function resolveSessionUser(token: string): Promise<
+  | { status: "ok"; user: SessionUser }
   | { status: "expired" }
-  | { status: "invalid" };
-
-async function verifySupabaseJwt(token: string): Promise<ResolvedSessionResult> {
-  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-  if (!supabaseUrl || !supabaseAnonKey || !token) return { status: "invalid" };
-
-  try {
-    const res = await fetch(`${supabaseUrl.replace(/\/+$/, "")}/auth/v1/user`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        apikey: supabaseAnonKey,
-      },
-    });
-    if (!res.ok) return { status: "invalid" };
-
-    const sbUser = (await res.json()) as {
-      id?: string;
-      email?: string;
-      user_metadata?: { username?: unknown; role?: unknown; balance?: unknown };
-      app_metadata?: { role?: unknown; login_session_expires_at?: unknown };
-    };
-    if (!sbUser?.id) return { status: "invalid" };
-
-    const hasServiceKey = Boolean(getSupabaseServiceRoleKey());
-    const metaExp =
-      typeof sbUser.app_metadata?.login_session_expires_at === "number" &&
-      Number.isFinite(sbUser.app_metadata.login_session_expires_at)
-        ? sbUser.app_metadata.login_session_expires_at
-        : null;
-    const memExp = inMemoryLoginSessionExpiries.get(sbUser.id) ?? null;
-    const iatMs = decodeJwtIssuedAtMs(token);
-    const sessionExpiresAt = hasServiceKey
-      ? metaExp !== null
-        ? metaExp
-        : memExp !== null
-          ? memExp
-          : iatMs !== null
-            ? iatMs + LOGIN_SESSION_TTL_MS
-            : null
-      : memExp !== null
-        ? memExp
-        : iatMs !== null
-          ? iatMs + LOGIN_SESSION_TTL_MS
-          : null;
-
-    if (sessionExpiresAt !== null && Date.now() >= sessionExpiresAt) {
-      return { status: "expired" };
-    }
-
-    const metaName =
-      typeof sbUser.user_metadata?.username === "string"
-        ? sbUser.user_metadata.username.trim()
-        : "";
-    const emailLocal = typeof sbUser.email === "string" ? sbUser.email.split("@")[0] : "";
-    const username = metaName || emailLocal || "user";
-    const isAdmin =
-      sbUser.app_metadata?.role === "admin" ||
-      sbUser.user_metadata?.role === "admin" ||
-      username.toLowerCase() === "atulay" ||
-      username.toLowerCase() === getAdminUsername().toLowerCase();
-    const rawBal = Number(sbUser.user_metadata?.balance);
-    const metaBalance = Number.isFinite(rawBal) && rawBal >= 0 ? roundUsdt(rawBal) : 0;
-    const walletBalance =
-      !isAdmin && sbUser.email
-        ? await fetchServerSupabaseWalletBalance(sbUser.email, token)
-        : null;
-
+  | { status: "invalid"; message?: string }
+> {
+  if (DISABLE_LOGIN_BYPASS) {
     return {
       status: "ok",
       user: {
-        username,
-        role: isAdmin ? "admin" : "customer",
-        jti: `sb:${sbUser.id}`,
-        balance: walletBalance ?? metaBalance,
-        email: sbUser.email,
-        token,
-        sessionExpiresAt,
+        id: "bypass-admin",
+        email: "admin@rezzex.top",
+        username: "admin",
+        role: "admin",
+        balance: 0,
+        sessionExpiresAt: Date.now() + 24 * 60 * 60 * 1000,
       },
     };
-  } catch {
-    return { status: "invalid" };
   }
-}
 
-async function resolveSession(token: string): Promise<ResolvedSessionResult> {
   if (!token) return { status: "invalid" };
-  const local = verifySessionToken(token);
-  if (local) return { status: "ok", user: local };
-  return verifySupabaseJwt(token);
+  const hash = tokenHash(token);
+  if (revokedTokens.has(hash)) return { status: "expired" };
+
+  const client = createSupabaseAnonClient() ?? createSupabaseAdminClient();
+  if (!client) {
+    return {
+      status: "invalid",
+      message: "Supabase URL/Anon Key are not configured in server environment variables.",
+    };
+  }
+
+  const { data, error } = await client.auth.getUser(token);
+  if (error || !data.user) {
+    return { status: "invalid", message: "Invalid or expired Supabase session." };
+  }
+
+  const trackedExp = sessionWindowByTokenHash.get(hash);
+  const metaExp =
+    typeof data.user.app_metadata?.login_session_expires_at === "number"
+      ? data.user.app_metadata.login_session_expires_at
+      : null;
+  const sessionExpiresAt = trackedExp ?? metaExp ?? Date.now() + LOGIN_SESSION_TTL_MS;
+
+  if (Date.now() >= sessionExpiresAt) {
+    return { status: "expired" };
+  }
+
+  const email = (data.user.email ?? "").trim().toLowerCase();
+  const isAdmin = data.user.app_metadata?.role === "admin" || isAdminEmail(email);
+  const username =
+    (typeof data.user.user_metadata?.username === "string" &&
+      data.user.user_metadata.username.trim()) ||
+    (email ? email.split("@")[0] : "user");
+
+  let balance = 0;
+  if (!isAdmin && email) {
+    const adminClient = createSupabaseAdminClient();
+    const dbClient = adminClient ?? client;
+    const { data: wData } = await dbClient
+      .from("wallets")
+      .select("balance")
+      .eq("email", email)
+      .maybeSingle();
+    if (wData && typeof Number(wData.balance) === "number") {
+      balance = roundUsdt(Math.max(0, Number(wData.balance) || 0));
+    }
+  }
+
+  return {
+    status: "ok",
+    user: {
+      id: data.user.id,
+      email,
+      username,
+      role: isAdmin ? "admin" : "customer",
+      balance,
+      sessionExpiresAt,
+    },
+  };
 }
 
-async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
   const token = extractBearerToken(req);
-  const resolved = await resolveSession(token);
+  const resolved = await resolveSessionUser(token);
   if (resolved.status !== "ok") {
-    if (resolved.status === "expired") {
-      res.status(401).json({
-        status: "error",
-        code: "SESSION_EXPIRED",
-        message: "Your 5-minute login session has expired. Please sign in again.",
-      });
-      return;
-    }
-    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-    const missingEnv = !supabaseUrl || !supabaseAnonKey;
     res.status(401).json({
       status: "error",
-      code: missingEnv ? "SUPABASE_ENV_MISSING" : "UNAUTHORIZED",
-      message: missingEnv
-        ? "Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are missing in backend settings."
-        : "Sign in with an admin-created account to continue.",
+      code: resolved.status === "expired" ? "SESSION_EXPIRED" : "UNAUTHORIZED",
+      message:
+        resolved.status === "expired"
+          ? "Your 5-minute login session has expired. Please sign in again."
+          : resolved.message ?? "Authentication required.",
     });
     return;
   }
@@ -690,26 +648,21 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
   next();
 }
 
-async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+async function requireAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
   const token = extractBearerToken(req);
-  const resolved = await resolveSession(token);
+  const resolved = await resolveSessionUser(token);
   if (resolved.status !== "ok") {
-    if (resolved.status === "expired") {
-      res.status(401).json({
-        status: "error",
-        code: "SESSION_EXPIRED",
-        message: "Your 5-minute login session has expired. Please sign in again.",
-      });
-      return;
-    }
-    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-    const missingEnv = !supabaseUrl || !supabaseAnonKey;
     res.status(401).json({
       status: "error",
-      code: missingEnv ? "SUPABASE_ENV_MISSING" : "UNAUTHORIZED",
-      message: missingEnv
-        ? "Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are missing in backend settings."
-        : "Admin authentication required.",
+      code: resolved.status === "expired" ? "SESSION_EXPIRED" : "UNAUTHORIZED",
+      message:
+        resolved.status === "expired"
+          ? "Your 5-minute login session has expired. Please sign in again."
+          : resolved.message ?? "Admin authentication required.",
     });
     return;
   }
@@ -725,15 +678,16 @@ async function requireAdmin(req: AuthenticatedRequest, res: Response, next: Next
   next();
 }
 
-function roundUsdt(amount: number): number {
-  return Math.round(amount * 100) / 100;
-}
-
-function convertInrToUsdt(inrPrice: number, applyCustomerRate = true): number {
+function computeTierUsdt(
+  tier: { price: number; usd_price?: number },
+  applyCustomerRate = true,
+): number {
+  const baseUsd =
+    typeof tier.usd_price === "number" && Number.isFinite(tier.usd_price) && tier.usd_price > 0
+      ? tier.usd_price
+      : tier.price / inrPerUsdt;
   const multiplier = applyCustomerRate ? rateMultiplier * (1 + markupPercent / 100) : 1;
-  const adjustedInr = inrPrice * multiplier;
-  const usdt = adjustedInr / inrPerUsdt;
-  return Math.max(0.01, roundUsdt(usdt));
+  return Math.max(0.01, roundUsdt(baseUsd * multiplier));
 }
 
 function isDefaultTestProduct(product: CatalogProduct): boolean {
@@ -751,7 +705,7 @@ function isProductHidden(product: CatalogProduct): boolean {
 
 function formatPriceRangeUsdt(product: CatalogProduct, applyCustomerRate: boolean): string {
   const prices = (product.durations ?? [])
-    .map((d) => convertInrToUsdt(d.price, applyCustomerRate))
+    .map((d) => computeTierUsdt(d, applyCustomerRate))
     .filter((p) => Number.isFinite(p));
   if (prices.length === 0) return "—";
   const min = Math.min(...prices);
@@ -759,140 +713,413 @@ function formatPriceRangeUsdt(product: CatalogProduct, applyCustomerRate: boolea
   return min === max ? `$${min.toFixed(2)}` : `$${min.toFixed(2)}–$${max.toFixed(2)}`;
 }
 
-async function callMswApi<T extends { status: string; message?: string; code?: string }>(
-  params: Record<string, string | number>,
-): Promise<T> {
-  const apiKey = getMswApiKey();
+// =========================================================================
+// AdminShops Reseller API v1 (https://adminshops.com/api/v1)
+// =========================================================================
+
+interface AdminShopsRawProductRow {
+  product_id?: number | string;
+  product_name?: string;
+  duration?: string;
+  price?: number | string;
+  price_usd?: number | string;
+  disabled?: boolean;
+  stock?: number | string | null;
+  available?: number | string | boolean | null;
+  quantity?: number | string | null;
+  stock_count?: number | string | null;
+  keys_available?: number | string | null;
+  in_stock?: boolean | null;
+  out_of_stock?: boolean | null;
+  status?: string | null;
+}
+
+interface AdminShopsEnvelope<T> {
+  ok?: boolean;
+  status?: string;
+  data?: T;
+  detail?: unknown;
+  message?: string;
+  error?: string;
+}
+
+function deriveSystemLabel(productName: string): string {
+  const upper = productName.toUpperCase();
+  const hasIos = /\bIOS\b/.test(upper);
+  const hasNonRoot = /NON\s*-?\s*ROOT/.test(upper);
+  const hasRoot = /\bROOT\b/.test(upper) && !hasNonRoot;
+  const hasApk = /APK\s*MOD|APKMOD|\bAPK\b/.test(upper);
+
+  if (hasIos && (hasNonRoot || hasRoot || /ANDROID/.test(upper))) return "iOS + Android";
+  if (hasIos) return "iOS";
+  if (hasApk) return "APK Mod";
+  if (hasNonRoot && hasRoot) return "Root / Non-Root";
+  if (hasNonRoot) return "Non-Root";
+  if (hasRoot) return "Root";
+  return "Android";
+}
+
+function formatAdminShopsErrorDetail(detail: unknown, fallback: string): string {
+  if (typeof detail === "string" && detail.trim()) return detail.trim();
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0] as { msg?: unknown };
+    if (first && typeof first.msg === "string") return first.msg;
+  }
+  return fallback;
+}
+
+async function callAdminShopsHttp<T>(
+  subPath: string,
+  options?: { method?: "GET" | "POST"; body?: Record<string, unknown> },
+): Promise<{ ok: true; data: T } | { ok: false; code: string; message: string }> {
+  const apiKey = getResellerApiKey();
   if (!apiKey) {
     return {
-      status: "error",
+      ok: false,
       code: "MISSING_API_KEY",
       message:
-        "MSW_API_KEY is not configured in hosting environment variables. Add MSW_API_KEY in Vercel / hosting environment settings to load products and generate keys.",
-    } as T;
-  }
-
-  const formBody = new URLSearchParams();
-  formBody.set("api_key", apiKey);
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== null && String(value).length > 0) {
-      formBody.set(key, String(value));
-    }
+        "ADMINSHOPS_API_KEY is not configured in hosting environment variables. Add ADMINSHOPS_API_KEY in Vercel / AI Studio Secrets to load products and generate keys.",
+    };
   }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
+  const method = options?.method ?? "GET";
 
   try {
-    const response = await fetch(MSW_ENDPOINT, {
-      method: "POST",
+    const response = await fetch(`${ADMINSHOPS_BASE_URL}${subPath}`, {
+      method,
       headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-API-KEY": apiKey,
+        Authorization: `Bearer ${apiKey}`,
         Accept: "application/json",
+        ...(options?.body ? { "Content-Type": "application/json" } : {}),
       },
-      body: formBody.toString(),
+      body: options?.body ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
     });
 
     const rawText = await response.text();
-    let parsed: T;
+    let parsed: AdminShopsEnvelope<T> | null = null;
     try {
-      parsed = JSON.parse(rawText) as T;
+      parsed = JSON.parse(rawText) as AdminShopsEnvelope<T>;
     } catch {
       return {
-        status: "error",
+        ok: false,
         code: "INVALID_UPSTREAM_JSON",
-        message: `Reseller API returned an unexpected non-JSON response (HTTP ${response.status}).`,
-      } as T;
+        message: `AdminShops API returned an unexpected non-JSON response (HTTP ${response.status}).`,
+      };
     }
 
-    if (!response.ok && parsed.status !== "error") {
+    if (!response.ok || parsed?.ok === false) {
+      const msg =
+        (typeof parsed?.message === "string" && parsed.message.trim()) ||
+        (typeof parsed?.error === "string" && parsed.error.trim()) ||
+        formatAdminShopsErrorDetail(
+          parsed?.detail,
+          `AdminShops API returned HTTP ${response.status}.`,
+        );
       return {
-        status: "error",
-        code: `HTTP_${response.status}`,
-        message: parsed.message ?? `Reseller API returned HTTP ${response.status}.`,
-      } as T;
+        ok: false,
+        code: response.status === 401 ? "UNAUTHORIZED" : `HTTP_${response.status}`,
+        message: msg,
+      };
     }
 
-    return parsed;
+    const data = (parsed && "data" in parsed && parsed.data !== undefined
+      ? parsed.data
+      : (parsed as unknown)) as T;
+    return { ok: true, data };
   } catch (err) {
     const isAbort = err instanceof Error && err.name === "AbortError";
     return {
-      status: "error",
+      ok: false,
       code: isAbort ? "UPSTREAM_TIMEOUT" : "UPSTREAM_UNREACHABLE",
       message: isAbort
-        ? "Request to mswpannel.shop timed out after 15 seconds."
-        : "Could not reach mswpannel.shop Reseller API. Check network connectivity and try again.",
-    } as T;
+        ? "Request to adminshops.com timed out after 15 seconds."
+        : "Could not reach adminshops.com Reseller API. Check network connectivity and try again.",
+    };
   } finally {
     clearTimeout(timeout);
   }
 }
 
-async function fetchTotalCustomerWalletsUsdt(adminToken?: string): Promise<number> {
-  let total = 0;
-  for (const c of customers.values()) {
-    if (Number.isFinite(c.balance) && c.balance > 0) {
-      total += c.balance;
+function mapAdminShopsCatalogRows(
+  rows: AdminShopsRawProductRow[],
+  upstreamUsdRate?: number,
+): CatalogProduct[] {
+  const grouped = new Map<
+    string,
+    {
+      pid: number;
+      name: string;
+      system: string;
+      durations: CatalogProduct["durations"];
+      seenLabels: Set<string>;
     }
-  }
+  >();
 
-  const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-  const serviceKey = getSupabaseServiceRoleKey();
-  if (!supabaseUrl) return roundUsdt(total);
+  for (const row of rows) {
+    const rawId = Number(row.product_id);
+    const rawName = String(row.product_name ?? "").trim();
+    const rawDuration = String(row.duration ?? "").trim() || "Standard";
+    const price = Number(row.price);
+    if (!Number.isInteger(rawId) || rawId <= 0 || !rawName || !Number.isFinite(price) || price < 0) {
+      continue;
+    }
 
-  const headers: Record<string, string> | null = serviceKey
-    ? buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" })
-    : adminToken && supabaseAnonKey
-      ? {
-          Authorization: `Bearer ${adminToken}`,
-          apikey: supabaseAnonKey,
-          Accept: "application/json",
-        }
-      : null;
+    const rawPriceUsd = Number(row.price_usd);
+    const usdPrice =
+      Number.isFinite(rawPriceUsd) && rawPriceUsd > 0
+        ? rawPriceUsd
+        : upstreamUsdRate && Number.isFinite(upstreamUsdRate) && upstreamUsdRate > 0
+          ? roundUsdt(price / upstreamUsdRate)
+          : undefined;
 
-  if (!headers) return roundUsdt(total);
+    const groupKey = rawName.toLowerCase();
+    let entry = grouped.get(groupKey);
+    if (!entry) {
+      entry = {
+        pid: rawId,
+        name: rawName,
+        system: deriveSystemLabel(rawName),
+        durations: [],
+        seenLabels: new Set<string>(),
+      };
+      grouped.set(groupKey, entry);
+    } else if (rawId < entry.pid) {
+      entry.pid = rawId;
+    }
 
-  try {
-    const res = await fetch(`${supabaseUrl}/rest/v1/wallets?select=email,balance`, { headers });
-    if (!res.ok) return roundUsdt(total);
-    const rows = (await res.json().catch(() => [])) as Array<{ email?: unknown; balance?: unknown }>;
-    if (!Array.isArray(rows)) return roundUsdt(total);
-    for (const row of rows) {
-      const email = typeof row.email === "string" ? row.email.trim().toLowerCase() : "";
-      if (email && isProtectedAdminAccount(email)) continue;
-      const bal = Number(row.balance);
-      if (Number.isFinite(bal) && bal > 0) {
-        total += bal;
+    let durationLabel = rawDuration;
+    if (entry.seenLabels.has(durationLabel.toLowerCase())) {
+      durationLabel = `${rawDuration} (#${rawId})`;
+    }
+    entry.seenLabels.add(durationLabel.toLowerCase());
+
+    const disabled = Boolean(row.disabled);
+    const statusText = String(row.status ?? "").toLowerCase();
+    const explicitOutOfStock =
+      row.out_of_stock === true ||
+      row.in_stock === false ||
+      row.available === false ||
+      statusText.includes("out_of_stock") ||
+      statusText.includes("out of stock") ||
+      statusText === "sold_out" ||
+      statusText === "unavailable";
+
+    let parsedStock: number | null = null;
+    for (const candidate of [row.stock, row.keys_available, row.stock_count, row.available, row.quantity]) {
+      if (typeof candidate === "boolean" || candidate === null || candidate === undefined || candidate === "") {
+        continue;
+      }
+      const num = Number(candidate);
+      if (Number.isFinite(num) && num >= 0) {
+        parsedStock = Math.floor(num);
+        break;
       }
     }
-  } catch {
-    // Keep in-memory sum on transient network error
+
+    const stock = disabled || explicitOutOfStock ? 0 : parsedStock !== null ? parsedStock : 999;
+
+    entry.durations.push({
+      key: String(rawId),
+      duration: durationLabel,
+      price,
+      usd_price: usdPrice,
+      stock,
+      maintenance: disabled,
+    });
   }
 
-  return roundUsdt(total);
+  return Array.from(grouped.values()).map((entry) => {
+    const allDisabled = entry.durations.length === 0 || entry.durations.every((d) => d.maintenance);
+    const allOutOfStock =
+      !allDisabled && entry.durations.every((d) => d.maintenance || d.stock <= 0);
+    return {
+      pid: entry.pid,
+      product_id: String(entry.pid),
+      name: entry.name,
+      system: entry.system,
+      status: allDisabled ? "maintenance" : allOutOfStock ? "out_of_stock" : "active",
+      is_maintenance: allDisabled,
+      durations: entry.durations,
+    };
+  });
 }
 
-async function computeAdminBalanceSnapshot(adminToken?: string): Promise<{
-  upstreamOk: boolean;
-  upstreamBalanceResponse: BalanceResponse;
-  upstreamAdminUsdt: number;
-  allocatedCustomerUsdt: number;
-  availableAdminUsdt: number;
-}> {
+function extractGeneratedKeysFromPayload(data: Record<string, unknown>): string[] {
+  const collected: string[] = [];
+  const pushItem = (item: unknown) => {
+    if (typeof item === "string" && item.trim()) {
+      collected.push(item.trim());
+    } else if (item && typeof item === "object") {
+      const obj = item as Record<string, unknown>;
+      const candidate = obj.key ?? obj.license_key ?? obj.code ?? obj.value;
+      if (typeof candidate === "string" && candidate.trim()) {
+        collected.push(candidate.trim());
+      }
+    }
+  };
+
+  if (Array.isArray(data.keys)) {
+    for (const item of data.keys) pushItem(item);
+  }
+  if (collected.length === 0 && typeof data.key === "string" && data.key.trim()) {
+    collected.push(data.key.trim());
+  }
+  if (collected.length === 0 && typeof data.license_key === "string" && data.license_key.trim()) {
+    collected.push(data.license_key.trim());
+  }
+  if (collected.length === 0 && typeof data.code === "string" && data.code.trim()) {
+    collected.push(data.code.trim());
+  }
+  if (collected.length === 0 && Array.isArray(data.items)) {
+    for (const item of data.items) pushItem(item);
+  }
+  return collected;
+}
+
+async function fetchAdminShopsBalance(): Promise<BalanceResponse> {
+  const ping = await callAdminShopsHttp<{
+    balance?: number | string;
+    currency?: string;
+    username?: string;
+    email?: string;
+    user_id?: string | number;
+  }>("/ping");
+
+  if (ping.ok && ping.data && ping.data.balance !== undefined) {
+    const num = Number(ping.data.balance);
+    return {
+      status: "success",
+      balance: Number.isFinite(num) ? num : 0,
+      currency: String(ping.data.currency ?? "INR"),
+      email:
+        typeof ping.data.email === "string"
+          ? ping.data.email
+          : typeof ping.data.username === "string"
+            ? ping.data.username
+            : undefined,
+      user_id: ping.data.user_id !== undefined ? String(ping.data.user_id) : undefined,
+    };
+  }
+
+  const bal = await callAdminShopsHttp<{ balance?: number | string; currency?: string }>("/balance");
+  if (!bal.ok) {
+    return { status: "error", code: bal.code, message: bal.message };
+  }
+  const num = Number(bal.data?.balance);
+  return {
+    status: "success",
+    balance: Number.isFinite(num) ? num : 0,
+    currency: String(bal.data?.currency ?? "INR"),
+  };
+}
+
+async function fetchAdminShopsCatalog(): Promise<CatalogResponse> {
+  const res = await callAdminShopsHttp<{
+    products?: AdminShopsRawProductRow[];
+    usd_rate?: number | string;
+  }>("/catalog");
+  if (!res.ok) {
+    return { status: "error", code: res.code, message: res.message };
+  }
+  const rows = Array.isArray(res.data?.products) ? res.data.products : [];
+  const rawUsdRate = Number(res.data?.usd_rate);
+  const upstreamUsdRate = Number.isFinite(rawUsdRate) && rawUsdRate > 0 ? rawUsdRate : undefined;
+  if (upstreamUsdRate) {
+    upstreamUsdRateCache = upstreamUsdRate;
+  }
+  return { status: "success", products: mapAdminShopsCatalogRows(rows, upstreamUsdRate) };
+}
+
+async function fetchCatalogCached(force: boolean): Promise<CatalogResponse> {
+  if (!force && catalogCache && Date.now() < catalogCache.expiresAt) {
+    return { status: "success", products: catalogCache.products };
+  }
+  const fresh = await fetchAdminShopsCatalog();
+  if (fresh.status === "success" && Array.isArray(fresh.products)) {
+    catalogCache = { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, products: fresh.products };
+  }
+  return fresh;
+}
+
+async function generateAdminShopsKeys(
+  upstreamProductId: number,
+  quantity: number,
+): Promise<BuyResponse> {
+  const res = await callAdminShopsHttp<Record<string, unknown>>("/generate", {
+    method: "POST",
+    body: { product_id: upstreamProductId, quantity },
+  });
+  if (!res.ok) {
+    return { status: "error", code: res.code, message: res.message };
+  }
+  const payload = res.data ?? {};
+  const keys = extractGeneratedKeysFromPayload(payload);
+  if (keys.length === 0) {
+    return {
+      status: "error",
+      code: "NO_KEYS_RETURNED",
+      message: "AdminShops API did not return any license keys for this request.",
+    };
+  }
+  const rawRem =
+    payload.remaining_balance ?? payload.balance_after ?? payload.new_balance ?? payload.balance;
+  const remainingNum = Number(rawRem);
+  return {
+    status: "success",
+    order_id: String(payload.order_id ?? payload.id ?? `ORD-${Date.now()}`),
+    product_name:
+      typeof payload.product_name === "string" && payload.product_name.trim()
+        ? payload.product_name.trim()
+        : undefined,
+    duration:
+      typeof payload.duration === "string" && payload.duration.trim()
+        ? payload.duration.trim()
+        : undefined,
+    key: keys[0],
+    keys,
+    remaining_balance: Number.isFinite(remainingNum) ? remainingNum : undefined,
+  };
+}
+
+async function fetchAllocatedCustomerUsdt(): Promise<number> {
+  const adminClient = createSupabaseAdminClient();
+  if (!adminClient) return 0;
+  try {
+    const { data, error } = await adminClient.from("wallets").select("email, balance");
+    if (error || !Array.isArray(data)) return 0;
+    let total = 0;
+    for (const row of data) {
+      const email = String(row.email ?? "").trim().toLowerCase();
+      if (isAdminEmail(email)) continue;
+      const bal = Number(row.balance);
+      if (Number.isFinite(bal) && bal > 0) total += bal;
+    }
+    return roundUsdt(total);
+  } catch {
+    return 0;
+  }
+}
+
+async function computeAdminBalanceSnapshot() {
   const [balData, allocatedCustomerUsdt] = await Promise.all([
-    callMswApi<BalanceResponse>({ action: "balance" }),
-    fetchTotalCustomerWalletsUsdt(adminToken),
+    fetchAdminShopsBalance(),
+    fetchAllocatedCustomerUsdt(),
+    fetchCatalogCached(false),
   ]);
   const upstreamOk = balData.status === "success" && typeof balData.balance === "number";
+  const balCurrency = String(balData.currency ?? "INR").toUpperCase();
+  const effectiveUsdRate = upstreamUsdRateCache > 0 ? upstreamUsdRateCache : 50;
   const upstreamAdminUsdt = upstreamOk
-    ? roundUsdt((Number(balData.balance) / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER)
+    ? balCurrency === "USD" || balCurrency === "USDT"
+      ? roundUsdt(Number(balData.balance))
+      : roundUsdt(Number(balData.balance) / effectiveUsdRate)
     : 0;
   const availableAdminUsdt = upstreamOk
-    ? Math.max(0, roundUsdt(upstreamAdminUsdt - allocatedCustomerUsdt))
+    ? roundUsdt(Math.max(0, upstreamAdminUsdt - allocatedCustomerUsdt))
     : 0;
-
   return {
     upstreamOk,
     upstreamBalanceResponse: balData,
@@ -902,226 +1129,65 @@ async function computeAdminBalanceSnapshot(adminToken?: string): Promise<{
   };
 }
 
-async function fetchCatalogCached(forceRefresh = false): Promise<CatalogResponse> {
-  if (!forceRefresh && catalogCache && Date.now() < catalogCache.expiresAt) {
-    return { status: "success", products: catalogCache.products };
-  }
-  const data = await callMswApi<CatalogResponse>({ action: "catalog" });
-  if (data.status === "success" && Array.isArray(data.products)) {
-    catalogCache = {
-      expiresAt: Date.now() + 10_000,
-      products: data.products,
-    };
-  }
-  return data;
-}
-
-interface ValidatedBuyInput {
-  ok: true;
-  productId: number;
-  duration: string;
-  quantity: number;
-  androidId?: string;
-}
-
-interface InvalidBuyInput {
-  ok: false;
-  message: string;
-}
-
-function validateBuyInput(raw: {
-  product_id?: unknown;
-  duration?: unknown;
-  quantity?: unknown;
-  android_id?: unknown;
-}): ValidatedBuyInput | InvalidBuyInput {
-  const pidNum = Number(raw.product_id);
-  if (!Number.isInteger(pidNum) || pidNum <= 0) {
-    return { ok: false, message: "Select a valid product panel." };
-  }
-
-  const durationStr = typeof raw.duration === "string" ? raw.duration.trim() : "";
-  if (!durationStr || durationStr.length > 64) {
-    return { ok: false, message: "Select a valid validity duration." };
-  }
-
-  const qtyRaw =
-    raw.quantity === undefined || raw.quantity === null || raw.quantity === "" ? 1 : Number(raw.quantity);
-  if (!Number.isInteger(qtyRaw) || qtyRaw < 1 || qtyRaw > 10) {
-    return { ok: false, message: "Quantity must be between 1 and 10." };
-  }
-
-  let androidId: string | undefined;
-  if (typeof raw.android_id === "string" && raw.android_id.trim().length > 0) {
-    const cleaned = raw.android_id.trim();
-    if (cleaned.length > 64 || !/^[a-zA-Z0-9._:-]+$/.test(cleaned)) {
+async function callTelegramBotApi<T = unknown>(
+  botToken: string,
+  method: string,
+  body?: Record<string, unknown>,
+): Promise<{ ok: boolean; result?: T; message?: string }> {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: body ? "POST" : "GET",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const parsed = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      result?: T;
+      description?: string;
+    } | null;
+    if (!res.ok || !parsed?.ok) {
       return {
         ok: false,
-        message: "Device ID may only contain letters, numbers, dots, hyphens, colons, or underscores.",
+        message: parsed?.description ?? `Telegram API returned HTTP ${res.status}.`,
       };
     }
-    androidId = cleaned;
+    return { ok: true, result: parsed.result };
+  } catch {
+    return { ok: false, message: "Could not reach Telegram Bot API." };
   }
-
-  return {
-    ok: true,
-    productId: pidNum,
-    duration: durationStr,
-    quantity: qtyRaw,
-    androidId,
-  };
 }
 
-export function createApiApp(): express.Express {
+export function createApiApp(): Express {
   const app = express();
-  app.use(express.json({ limit: "256kb" }));
+  app.use(express.json({ limit: "1mb" }));
 
+  // Health Check
   app.get("/api/health", (_req: Request, res: Response) => {
-    res.json({ status: "ok" });
-  });
-
-  // Public auth status & browser-safe Supabase config
-  app.get("/api/auth/status", (_req: Request, res: Response) => {
     res.json({
-      envConfigured: Boolean(getEnvAdminPasscode()),
-      adminSetupRequired: false,
+      status: "ok",
+      backend: "supabase",
+      loginDisabled: DISABLE_LOGIN_BYPASS,
     });
   });
 
-  app.get("/api/auth/config", (_req: Request, res: Response) => {
-    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-    res.json({
-      supabaseUrl,
-      supabaseAnonKey,
-    });
-  });
-
-  // Safe fallback proxy for Supabase Auth & REST when client networks/ISPs block *.supabase.co
-  app.all("/api/supabase-proxy/*", async (req: Request, res: Response) => {
-    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-
-    if (!supabaseUrl || !supabaseAnonKey) {
-      res.status(503).json({ message: "Supabase configuration is missing on server." });
-      return;
-    }
-
-    const prefix = "/api/supabase-proxy";
-    const rawSubPath = req.originalUrl.startsWith(prefix) ? req.originalUrl.slice(prefix.length) : "";
-    let subPath = rawSubPath;
-    const qIdx = rawSubPath.indexOf("?");
-    if (qIdx !== -1) {
-      const basePath = rawSubPath.slice(0, qIdx);
-      const searchParams = new URLSearchParams(rawSubPath.slice(qIdx + 1));
-      searchParams.delete("...route");
-      searchParams.delete("route");
-      const cleanedQuery = searchParams.toString();
-      subPath = cleanedQuery ? `${basePath}?${cleanedQuery}` : basePath;
-    }
-    if (
-      (!subPath.startsWith("/auth/v1/") && !subPath.startsWith("/rest/v1/")) ||
-      subPath.includes("..")
-    ) {
-      res.status(400).json({ message: "Unsupported Supabase proxy path." });
-      return;
-    }
-
-    const forwardHeaders: Record<string, string> = {
-      apikey: typeof req.headers.apikey === "string" ? req.headers.apikey : supabaseAnonKey,
-      Accept: typeof req.headers.accept === "string" ? req.headers.accept : "application/json",
-    };
-    for (const headerName of [
-      "authorization",
-      "content-type",
-      "prefer",
-      "x-client-info",
-      "x-supabase-api-version",
-    ]) {
-      const val = req.headers[headerName];
-      if (typeof val === "string" && val.length > 0) {
-        forwardHeaders[headerName] = val;
-      }
-    }
-
-    const hasBody = !["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase());
-    const bodyPayload =
-      hasBody && req.body !== undefined && Object.keys(req.body).length > 0
-        ? JSON.stringify(req.body)
-        : undefined;
-
-    try {
-      const upstreamRes = await fetch(`${supabaseUrl}${subPath}`, {
-        method: req.method,
-        headers: forwardHeaders,
-        body: bodyPayload,
-      });
-      const contentType = upstreamRes.headers.get("content-type");
-      if (contentType) {
-        res.setHeader("Content-Type", contentType);
-      }
-      const text = await upstreamRes.text();
-      res.status(upstreamRes.status).send(text);
-    } catch {
-      res.status(502).json({ message: "Failed to reach Supabase upstream from server." });
-    }
-  });
-
-  // Unified Login (Admin ATULAY or Admin-Created Customers; No public registration)
-  app.post("/api/auth/login", async (req: Request, res: Response) => {
-    const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
-    const password = typeof req.body?.password === "string" ? req.body.password : "";
-    const adminUsername = getAdminUsername();
-
-    // Check integrated Admin login first (Username & Password in same customer login)
-    if (rawUser && rawUser.toLowerCase() === adminUsername.toLowerCase()) {
-      if (!verifyAdminPassword(password)) {
-        res.status(401).json({
-          status: "error",
-          message: "Invalid username or password. Contact your administrator for account access.",
-        });
-        return;
-      }
-
-      const bal = await callMswApi<BalanceResponse>({ action: "balance" });
-      const inrBal = bal.status === "success" && typeof bal.balance === "number" ? bal.balance : 0;
-      const token = createSessionToken(adminUsername, "admin");
-      res.json({
-        status: "success",
-        token,
-        user: {
-          username: adminUsername,
-          role: "admin",
-          balance: roundUsdt((inrBal / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER),
-        },
-      });
-      return;
-    }
-
-    const record = customers.get(rawUser.toLowerCase());
-    if (!record || !password || !verifySecret(password, record.salt, record.passwordHash)) {
-      res.status(401).json({
-        status: "error",
-        message: "Invalid username or password. Contact your administrator for account access.",
-      });
-      return;
-    }
-
-    const token = createSessionToken(record.username, "customer");
+  // Public registration info (used by QR payment modal popup)
+  app.get("/api/auth/registration-info", async (_req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const s = getRegistrationSettings();
     res.json({
       status: "success",
-      token,
-      user: {
-        username: record.username,
-        role: "customer",
-        balance: record.balance,
-      },
+      feeInr: s.feeInr,
+      bonusUsdt: s.bonusUsdt,
+      upiId: s.upiId,
+      upiName: s.upiName,
+      serviceKeyConfigured: Boolean(getSupabaseUrl() && getSupabaseServiceRoleKey()),
     });
   });
 
-  // Sign-In Step 1 (Password check + optional Telegram OTP)
+  // Login Step 1 (Supabase Email/Password)
   app.post("/api/auth/login-step1", async (req: Request, res: Response) => {
     const identifier = typeof req.body?.identifier === "string" ? req.body.identifier.trim() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
-
     if (!identifier || !password) {
       res.status(400).json({
         status: "error",
@@ -1130,503 +1196,266 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-    if (!supabaseUrl || !supabaseAnonKey) {
+    const anonClient = createSupabaseAnonClient();
+    if (!anonClient) {
       res.status(503).json({
         status: "error",
-        message:
-          "Supabase authentication is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your environment variables.",
+        message: "Supabase URL/Anon Key are not configured on the server.",
       });
       return;
     }
 
-    const email = resolveServerLoginEmail(identifier);
-    try {
-      const tokenRes = await fetch(`${supabaseUrl}/auth/v1/token?grant_type=password`, {
-        method: "POST",
-        headers: {
-          apikey: supabaseAnonKey,
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({ email, password }),
-      });
+    const email = resolveLoginEmail(identifier);
+    let { data, error } = await anonClient.auth.signInWithPassword({ email, password });
 
-      const tokenData = (await tokenRes.json().catch(() => null)) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        expires_at?: number;
-        token_type?: string;
-        user?: RawSupabaseAdminUser;
-        error_description?: string;
-        msg?: string;
-        message?: string;
-      } | null;
-
-      if (!tokenRes.ok || !tokenData?.access_token || !tokenData?.refresh_token || !tokenData?.user?.id) {
-        const rawErr = (
-          tokenData?.error_description ??
-          tokenData?.msg ??
-          tokenData?.message ??
-          "Invalid login credentials"
-        ).trim();
-        const lower = rawErr.toLowerCase();
-        let friendly = rawErr;
-        if (lower.includes("invalid login credentials")) {
-          friendly = `Invalid username/email or password for "${email}".`;
-        } else if (lower.includes("email not confirmed")) {
-          friendly = "Email address is not confirmed in Supabase.";
-        } else if (lower.includes("banned") || lower.includes("suspended")) {
-          friendly = "This account has been suspended by the administrator.";
-        }
-        res.status(401).json({ status: "error", message: friendly });
-        return;
-      }
-
-      const userId = tokenData.user.id;
-      const serviceKey = getSupabaseServiceRoleKey();
-      let freshAppMeta: Record<string, unknown> = tokenData.user.app_metadata ?? {};
-
-      if (serviceKey) {
-        const adminUserRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-          headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-        }).catch(() => null);
-        if (adminUserRes?.ok) {
-          const adminUser = (await adminUserRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
-          if (adminUser?.app_metadata) {
-            freshAppMeta = adminUser.app_metadata;
-          }
+    // Backward-compatibility fallback for accounts created before switching from .local to .top
+    if ((error || !data.session || !data.user) && !identifier.includes("@")) {
+      const legacyEmail = `${identifier.trim().toLowerCase()}@rezzex.local`;
+      if (legacyEmail !== email) {
+        const retry = await anonClient.auth.signInWithPassword({ email: legacyEmail, password });
+        if (!retry.error && retry.data.session && retry.data.user) {
+          data = retry.data;
+          error = null;
         }
       }
+    }
 
-      const isAdminAccount = isProtectedAdminAccount(
-        tokenData.user.email ?? email,
-        freshAppMeta,
-        tokenData.user.user_metadata,
-      );
-      const savedChatId =
-        typeof freshAppMeta.telegram_chat_id === "string" ? freshAppMeta.telegram_chat_id.trim() : "";
-      const fallbackChatId = fallbackTelegramChatIds.get(email.toLowerCase()) ?? "";
-      const telegramChatId =
-        savedChatId ||
-        fallbackChatId ||
-        (isAdminAccount && getTelegramBotToken() ? getAdminEnvTelegramChatId() : "");
-
-      if (!telegramChatId) {
-        const sessionExpiresAt = await stampLoginSessionExpiry(
-          userId,
-          supabaseUrl,
-          serviceKey,
-          freshAppMeta,
-        );
-        res.json({
-          status: "success",
-          otpRequired: false,
-          sessionExpiresAt,
-          session: {
-            access_token: tokenData.access_token,
-            refresh_token: tokenData.refresh_token,
-            expires_in: tokenData.expires_in,
-            expires_at: tokenData.expires_at,
-            token_type: tokenData.token_type,
-            user: tokenData.user,
-          },
-        });
-        return;
-      }
-
-      const botToken = getTelegramBotToken();
-      if (!botToken) {
-        res.status(503).json({
-          status: "error",
-          message:
-            "Telegram Bot OTP is required for this account, but TELEGRAM_BOT_TOKEN is not configured in server environment variables.",
-        });
-        return;
-      }
-
-      const otpCode = String(crypto.randomInt(100000, 1000000));
-      const challengeId = crypto.randomUUID();
-      const now = Date.now();
-      const exp = now + 5 * 60 * 1000;
-      const otpHash = hashOtpCode(challengeId, userId, otpCode);
-
-      const tgSend = await callTelegramBotApi(botToken, "sendMessage", {
-        chat_id: telegramChatId,
-        text: `REZZEXLICENCEDASHBOARD Login OTP\n\nAccount: ${email}\nCode: ${otpCode}\n\nValid for 5 minutes. Do not share this code.`,
+    if (error || !data.session || !data.user) {
+      res.status(401).json({
+        status: "error",
+        message: error?.message ?? `Invalid username/email or password for "${identifier}".`,
       });
+      return;
+    }
 
-      if (!tgSend.ok) {
+    if (data.user.app_metadata?.approval_status === "pending") {
+      res.status(403).json({
+        status: "error",
+        message: "Your account is pending manual verification (checked between 3:00 PM and 10:00 PM).",
+      });
+      return;
+    }
+
+    const signedEmail = (data.user.email ?? "").trim().toLowerCase();
+    const isAdminUser = data.user.app_metadata?.role === "admin" || isAdminEmail(signedEmail);
+    const username =
+      (typeof data.user.user_metadata?.username === "string" &&
+        data.user.user_metadata.username.trim()) ||
+      (signedEmail ? signedEmail.split("@")[0] : "user");
+
+    // Require 2-step OTP for Admin logins whenever SMS (Fast2SMS/Twilio) or Telegram OTP is configured
+    const adminTelegramFallback =
+      typeof data.user.app_metadata?.telegram_chat_id === "string"
+        ? data.user.app_metadata.telegram_chat_id.trim()
+        : "";
+    const otpStatus = getAdminOtpStatus(adminTelegramFallback);
+    if (isAdminUser && otpStatus.configured) {
+      const otp = String(crypto.randomInt(100000, 1000000));
+      const sent = await sendAdminLoginOtp(otp, adminTelegramFallback);
+      if (!sent.ok) {
         res.status(502).json({
           status: "error",
-          message: tgSend.message ?? "Could not send Telegram OTP.",
+          message: `Could not send admin OTP: ${sent.message}`,
         });
         return;
       }
-
-      if (serviceKey) {
-        const pendingMeta: PendingOtpMetadata = {
-          jti: challengeId,
-          hash: otpHash,
-          exp,
-          attempts: 0,
-          sentAt: now,
-        };
-        await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-          method: "PUT",
-          headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-          body: JSON.stringify({
-            app_metadata: {
-              ...freshAppMeta,
-              telegram_otp_pending: pendingMeta,
-            },
-          }),
-        }).catch(() => null);
-      }
-
-      inMemoryOtpState.set(challengeId, { attempts: 0, consumed: false });
-
-      const challengeToken = encryptOtpChallenge({
-        jti: challengeId,
-        userId,
-        email,
-        chatId: telegramChatId,
-        otpHash,
-        exp,
-        sentAt: now,
+      const challengeId = crypto.randomBytes(24).toString("hex");
+      pendingAdminOtpChallenges.set(challengeId, {
+        otpHash: hashOtp(otp),
+        expiresAt: Date.now() + ADMIN_OTP_TTL_MS,
+        attempts: 0,
+        email: signedEmail,
+        username,
+        channel: sent.channel,
         session: {
-          access_token: tokenData.access_token,
-          refresh_token: tokenData.refresh_token,
-          expires_in: tokenData.expires_in,
-          expires_at: tokenData.expires_at,
-          token_type: tokenData.token_type,
-          user: tokenData.user,
+          access_token: data.session.access_token,
+          refresh_token: data.session.refresh_token,
         },
       });
-
       res.json({
-        status: "otp_required",
+        status: "success",
         otpRequired: true,
-        challengeToken,
-        maskedTarget: maskTelegramChatId(telegramChatId),
-        expiresInSeconds: 300,
-      });
-    } catch {
-      res.status(502).json({
-        status: "error",
-        message: "Unable to verify login credentials with authentication server.",
-      });
-    }
-  });
-
-  // Sign-In Step 2 (Verify 6-digit Telegram Bot OTP)
-  app.post("/api/auth/verify-telegram-otp", async (req: Request, res: Response) => {
-    const challengeToken =
-      typeof req.body?.challengeToken === "string" ? req.body.challengeToken.trim() : "";
-    const rawOtp = typeof req.body?.otp === "string" ? req.body.otp.replace(/\s+/g, "") : "";
-
-    if (!challengeToken || !/^\d{6}$/.test(rawOtp)) {
-      res.status(400).json({
-        status: "error",
-        message: "Enter the valid 6-digit OTP code sent to Telegram.",
-      });
-      return;
-    }
-
-    const payload = decryptOtpChallenge(challengeToken);
-    if (!payload) {
-      res.status(401).json({
-        status: "error",
-        message: "OTP session is invalid. Please sign in again.",
-      });
-      return;
-    }
-
-    if (Date.now() > payload.exp) {
-      res.status(401).json({
-        status: "error",
-        message: "This OTP code has expired. Request a new code or sign in again.",
-      });
-      return;
-    }
-
-    const memState = inMemoryOtpState.get(payload.jti);
-    if (memState?.consumed) {
-      res.status(401).json({
-        status: "error",
-        message: "This OTP code has already been used. Please sign in again.",
-      });
-      return;
-    }
-    if (memState && memState.attempts >= 5) {
-      res.status(429).json({
-        status: "error",
-        message: "Too many incorrect OTP attempts. Please sign in again.",
-      });
-      return;
-    }
-
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    let appMeta: Record<string, unknown> | null = null;
-    let pendingMeta: PendingOtpMetadata | null = null;
-
-    if (supabaseUrl && serviceKey) {
-      const userRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
-        headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-      }).catch(() => null);
-      if (userRes?.ok) {
-        const userObj = (await userRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
-        if (userObj) {
-          if (isUserCurrentlyBanned(userObj.banned_until)) {
-            res.status(403).json({
-              status: "error",
-              message: "This account has been suspended by the administrator.",
-            });
-            return;
-          }
-          appMeta = userObj.app_metadata ?? {};
-          const rawPending = appMeta.telegram_otp_pending as Partial<PendingOtpMetadata> | undefined;
-          if (!rawPending || rawPending.jti !== payload.jti) {
-            res.status(401).json({
-              status: "error",
-              message: "This OTP challenge is no longer active. Request a new code or sign in again.",
-            });
-            return;
-          }
-          if (typeof rawPending.exp === "number" && Date.now() > rawPending.exp) {
-            res.status(401).json({
-              status: "error",
-              message: "This OTP code has expired. Request a new code or sign in again.",
-            });
-            return;
-          }
-          if (typeof rawPending.attempts === "number" && rawPending.attempts >= 5) {
-            res.status(429).json({
-              status: "error",
-              message: "Too many incorrect OTP attempts. Please sign in again.",
-            });
-            return;
-          }
-          pendingMeta = {
-            jti: rawPending.jti,
-            hash: typeof rawPending.hash === "string" ? rawPending.hash : payload.otpHash,
-            exp: typeof rawPending.exp === "number" ? rawPending.exp : payload.exp,
-            attempts: typeof rawPending.attempts === "number" ? rawPending.attempts : 0,
-            sentAt: typeof rawPending.sentAt === "number" ? rawPending.sentAt : payload.sentAt,
-          };
-        }
-      }
-    }
-
-    const expectedHash = pendingMeta?.hash ?? payload.otpHash;
-    const isMatch = verifyOtpHash(payload.jti, payload.userId, rawOtp, expectedHash);
-
-    if (!isMatch) {
-      const nextAttempts = (pendingMeta?.attempts ?? memState?.attempts ?? 0) + 1;
-      inMemoryOtpState.set(payload.jti, {
-        attempts: nextAttempts,
-        consumed: nextAttempts >= 5,
-      });
-
-      if (supabaseUrl && serviceKey && appMeta && pendingMeta) {
-        const updatedPending =
-          nextAttempts >= 5 ? null : { ...pendingMeta, attempts: nextAttempts };
-        await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
-          method: "PUT",
-          headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-          body: JSON.stringify({
-            app_metadata: {
-              ...appMeta,
-              telegram_otp_pending: updatedPending,
-            },
-          }),
-        }).catch(() => null);
-      }
-
-      const remaining = Math.max(0, 5 - nextAttempts);
-      res.status(remaining === 0 ? 429 : 401).json({
-        status: "error",
+        challengeId,
+        channel: sent.channel,
+        maskedTarget: sent.maskedTarget,
         message:
-          remaining === 0
-            ? "Too many incorrect OTP attempts. Please sign in again."
-            : `Incorrect OTP code. ${remaining} ${remaining === 1 ? "attempt" : "attempts"} remaining.`,
+          sent.channel === "telegram"
+            ? `6-digit OTP sent to your Telegram (${sent.maskedTarget}).`
+            : `6-digit OTP sent via SMS to ${sent.maskedTarget}.`,
       });
       return;
     }
 
-    // Valid OTP — burn single-use state, stamp 5-minute login window, and return authenticated session
-    inMemoryOtpState.set(payload.jti, { attempts: 0, consumed: true });
-    const sessionExpiresAt = await stampLoginSessionExpiry(
-      payload.userId,
-      supabaseUrl,
-      serviceKey,
-      appMeta ?? {},
-      { telegram_otp_pending: null },
-    );
+    const expiresAt = Date.now() + LOGIN_SESSION_TTL_MS;
+    sessionWindowByTokenHash.set(tokenHash(data.session.access_token), expiresAt);
 
     res.json({
       status: "success",
-      sessionExpiresAt,
-      session: payload.session,
+      otpRequired: false,
+      sessionExpiresAt: expiresAt,
+      session: {
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token,
+      },
     });
   });
 
-  // Resend 6-digit Telegram OTP during an active challenge
-  app.post("/api/auth/resend-telegram-otp", async (req: Request, res: Response) => {
-    const challengeToken =
-      typeof req.body?.challengeToken === "string" ? req.body.challengeToken.trim() : "";
-    const payload = challengeToken ? decryptOtpChallenge(challengeToken) : null;
-    if (!payload) {
+  // Login Step 2 (Admin OTP Verification)
+  app.post("/api/auth/login-step2", async (req: Request, res: Response) => {
+    const challengeId = typeof req.body?.challengeId === "string" ? req.body.challengeId.trim() : "";
+    const otp = typeof req.body?.otp === "string" ? req.body.otp.replace(/\D/g, "") : "";
+    if (!challengeId || otp.length !== 6) {
+      res.status(400).json({ status: "error", message: "Enter the 6-digit OTP code." });
+      return;
+    }
+    const challenge = pendingAdminOtpChallenges.get(challengeId);
+    if (!challenge) {
+      res.status(401).json({ status: "error", message: "OTP session expired or invalid. Sign in again." });
+      return;
+    }
+    if (Date.now() > challenge.expiresAt) {
+      pendingAdminOtpChallenges.delete(challengeId);
+      res.status(401).json({ status: "error", message: "OTP expired. Please sign in again." });
+      return;
+    }
+    if (challenge.attempts >= ADMIN_OTP_MAX_ATTEMPTS) {
+      pendingAdminOtpChallenges.delete(challengeId);
+      res.status(429).json({ status: "error", message: "Too many wrong OTP attempts. Sign in again." });
+      return;
+    }
+
+    const expected = Buffer.from(challenge.otpHash, "hex");
+    const provided = Buffer.from(hashOtp(otp), "hex");
+    const valid =
+      expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+
+    if (!valid) {
+      challenge.attempts += 1;
+      const left = Math.max(0, ADMIN_OTP_MAX_ATTEMPTS - challenge.attempts);
+      if (left === 0) pendingAdminOtpChallenges.delete(challengeId);
       res.status(401).json({
         status: "error",
-        message: "OTP session is invalid or expired. Please sign in again.",
+        message: left > 0 ? `Invalid OTP. ${left} attempts left.` : "Too many wrong OTP attempts. Sign in again.",
       });
       return;
     }
 
-    const botToken = getTelegramBotToken();
-    if (!botToken) {
-      res.status(503).json({
-        status: "error",
-        message: "TELEGRAM_BOT_TOKEN is not configured on the server.",
-      });
-      return;
-    }
-
-    const now = Date.now();
-    if (now - payload.sentAt < 25_000) {
-      const waitSec = Math.ceil((25_000 - (now - payload.sentAt)) / 1000);
-      res.status(429).json({
-        status: "error",
-        message: `Please wait ${waitSec}s before requesting another OTP.`,
-      });
-      return;
-    }
-
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    let appMeta: Record<string, unknown> = {};
-
-    if (supabaseUrl && serviceKey) {
-      const userRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
-        headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-      }).catch(() => null);
-      if (userRes?.ok) {
-        const userObj = (await userRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
-        if (userObj?.app_metadata) {
-          appMeta = userObj.app_metadata;
-        }
-      }
-    }
-
-    const otpCode = String(crypto.randomInt(100000, 1000000));
-    const nextJti = crypto.randomUUID();
-    const nextExp = now + 5 * 60 * 1000;
-    const nextHash = hashOtpCode(nextJti, payload.userId, otpCode);
-
-    const tgSend = await callTelegramBotApi(botToken, "sendMessage", {
-      chat_id: payload.chatId,
-      text: `REZZEXLICENCEDASHBOARD Login OTP\n\nAccount: ${payload.email}\nCode: ${otpCode}\n\nValid for 5 minutes. Do not share this code.`,
-    });
-
-    if (!tgSend.ok) {
-      res.status(502).json({
-        status: "error",
-        message: tgSend.message ?? "Could not resend Telegram OTP.",
-      });
-      return;
-    }
-
-    inMemoryOtpState.set(payload.jti, { attempts: 0, consumed: true });
-    inMemoryOtpState.set(nextJti, { attempts: 0, consumed: false });
-
-    if (supabaseUrl && serviceKey) {
-      await fetch(`${supabaseUrl}/auth/v1/admin/users/${payload.userId}`, {
-        method: "PUT",
-        headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-        body: JSON.stringify({
-          app_metadata: {
-            ...appMeta,
-            telegram_otp_pending: {
-              jti: nextJti,
-              hash: nextHash,
-              exp: nextExp,
-              attempts: 0,
-              sentAt: now,
-            },
-          },
-        }),
-      }).catch(() => null);
-    }
-
-    const nextChallengeToken = encryptOtpChallenge({
-      jti: nextJti,
-      userId: payload.userId,
-      email: payload.email,
-      chatId: payload.chatId,
-      otpHash: nextHash,
-      exp: nextExp,
-      sentAt: now,
-      session: payload.session,
-    });
+    pendingAdminOtpChallenges.delete(challengeId);
+    const expiresAt = Date.now() + LOGIN_SESSION_TTL_MS;
+    sessionWindowByTokenHash.set(tokenHash(challenge.session.access_token), expiresAt);
+    recordAuditEvent(challenge.username, "ADMIN_OTP_LOGIN", `Verified via ${challenge.channel.toUpperCase()}`);
+    await persistAppSettingsToSupabase();
 
     res.json({
-      status: "otp_required",
-      challengeToken: nextChallengeToken,
-      maskedTarget: maskTelegramChatId(payload.chatId),
-      expiresInSeconds: 300,
+      status: "success",
+      sessionExpiresAt: expiresAt,
+      session: challenge.session,
     });
   });
 
-  // Sign Out
-  app.post("/api/auth/logout", async (req: Request, res: Response) => {
-    const token = extractBearerToken(req);
-    const localSession = token ? verifySessionToken(token) : null;
-    if (localSession) {
-      revokedTokenIds.add(localSession.jti);
+  // Paid Registration Request (creates pending Supabase user with UTR reference)
+  app.post("/api/auth/register", async (req: Request, res: Response) => {
+    const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+    const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const utr =
+      typeof req.body?.utr === "string"
+        ? req.body.utr.trim().toUpperCase().replace(/\s+/g, "")
+        : "";
+
+    if (!/^[a-zA-Z0-9._-]{3,24}$/.test(username) || /^\.|\.$|\.\./.test(username)) {
+      res.status(400).json({
+        status: "error",
+        message:
+          "Username must be 3–24 characters using letters, numbers, dots, hyphens, or underscores (no leading, trailing, or double dots).",
+      });
+      return;
     }
-    if (token && !localSession) {
-      const resolved = await verifySupabaseJwt(token);
-      if (resolved.status === "ok" && resolved.user.jti.startsWith("sb:")) {
-        const userId = resolved.user.jti.slice(3);
-        inMemoryLoginSessionExpiries.set(userId, 0);
-        const { supabaseUrl } = getSupabaseServerConfig();
-        const serviceKey = getSupabaseServiceRoleKey();
-        if (supabaseUrl && serviceKey) {
-          const userRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-            headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-          }).catch(() => null);
-          const userObj = userRes?.ok
-            ? ((await userRes.json().catch(() => null)) as RawSupabaseAdminUser | null)
-            : null;
-          await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-            method: "PUT",
-            headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-            body: JSON.stringify({
-              app_metadata: {
-                ...(userObj?.app_metadata ?? {}),
-                login_session_expires_at: 0,
-              },
-            }),
-          }).catch(() => null);
-        }
-      }
+    if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(rawEmail)) {
+      res.status(400).json({
+        status: "error",
+        message: "Enter a valid email address (or leave the email field empty).",
+      });
+      return;
+    }
+    if (RESERVED_PUBLIC_USERNAMES.has(username.toLowerCase())) {
+      res.status(400).json({ status: "error", message: "That username is reserved." });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ status: "error", message: "Password must be at least 6 characters." });
+      return;
+    }
+    if (!/^[A-Z0-9-]{6,40}$/.test(utr)) {
+      res.status(400).json({ status: "error", message: "Enter a valid UTR / Transaction ID." });
+      return;
+    }
+
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({
+        status: "error",
+        message: "SUPABASE_SERVICE_ROLE_KEY is required on the server to save signup requests.",
+      });
+      return;
+    }
+
+    const fallbackDomain = getAuthDomain().endsWith(".local") ? "rezzex.top" : getAuthDomain();
+    const email = rawEmail || `${username.toLowerCase()}@${fallbackDomain}`;
+    const s = getRegistrationSettings();
+
+    const { data, error } = await adminClient.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      ban_duration: "876000h",
+      user_metadata: { username },
+      app_metadata: {
+        role: "customer",
+        approval_status: "pending",
+        payment_utr: utr,
+        payment_fee_inr: s.feeInr,
+        bonus_usdt: s.bonusUsdt,
+        submitted_at: new Date().toISOString(),
+      },
+    });
+
+    if (error || !data.user) {
+      res.status(400).json({
+        status: "error",
+        message: error?.message ?? "Could not create account request.",
+      });
+      return;
+    }
+
+    res.json({
+      status: "success",
+      email,
+      message: `Request submitted! Payments are checked manually between 3:00 PM and 10:00 PM. Once verified, your account will be active with $${s.bonusUsdt.toFixed(2)} USDT balance.`,
+    });
+  });
+
+  // Logout
+  app.post("/api/auth/logout", (req: Request, res: Response) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      const hash = tokenHash(token);
+      revokedTokens.add(hash);
+      sessionWindowByTokenHash.delete(hash);
     }
     res.json({ status: "success" });
   });
 
-  // Authenticated User Profile & USDT Balance
+  // Storefront Profile & Live Balance
   app.get("/api/store/me", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const session = req.sessionUser!;
-    if (session.role === "admin") {
-      const snapshot = await computeAdminBalanceSnapshot(session.token);
+    const user = req.sessionUser!;
+    if (user.role === "admin") {
+      const snapshot = await computeAdminBalanceSnapshot();
       res.json({
         status: "success",
-        sessionExpiresAt: session.sessionExpiresAt ?? null,
+        sessionExpiresAt: user.sessionExpiresAt,
         user: {
-          username: session.username,
+          username: user.username,
           role: "admin",
           balance: snapshot.availableAdminUsdt,
         },
@@ -1634,61 +1463,43 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const customer = customers.get(session.username.toLowerCase());
-    if (!customer) {
-      if (session.jti.startsWith("sb:")) {
-        res.json({
-          status: "success",
-          sessionExpiresAt: session.sessionExpiresAt ?? null,
-          user: {
-            username: session.username,
-            role: "customer",
-            balance: session.balance ?? 0,
-          },
-        });
-        return;
-      }
-      res.status(401).json({ status: "error", message: "Customer account no longer exists." });
-      return;
-    }
     res.json({
       status: "success",
-      sessionExpiresAt: session.sessionExpiresAt ?? null,
+      sessionExpiresAt: user.sessionExpiresAt,
       user: {
-        username: customer.username,
+        username: user.username,
         role: "customer",
-        balance: customer.balance,
+        balance: user.balance,
       },
     });
   });
 
-  // Catalog converted to USDT
+  // Storefront Catalog (AdminShops API v1)
   app.post("/api/store/catalog", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const force = Boolean(req.body && req.body.force === true);
-    const data = await fetchCatalogCached(force);
-    if (data.status !== "success" || !Array.isArray(data.products)) {
-      res.json(data);
+    await hydrateAppSettingsFromSupabase();
+    const force = Boolean(req.body?.force);
+    const cat = await fetchCatalogCached(force);
+    if (cat.status !== "success" || !Array.isArray(cat.products)) {
+      res.status(502).json({
+        status: "error",
+        storefrontEnabled,
+        code: cat.code,
+        message: cat.message ?? "Catalog service is currently unavailable.",
+      });
       return;
     }
 
-    const isAdmin = req.sessionUser?.role === "admin";
-    const visibleProducts = data.products.filter((product) => !isProductHidden(product));
-    const transformedProducts: CatalogProduct[] = visibleProducts.map((product) => ({
-      pid: product.pid,
-      product_id: product.product_id,
-      name: product.name,
-      system: product.system,
-      status: product.status,
-      is_maintenance: product.is_maintenance,
-      durations: (product.durations ?? []).map((tier) => ({
-        key: tier.key,
-        duration: tier.duration,
-        price: convertInrToUsdt(tier.price, true),
-        inr_price: isAdmin ? tier.price : undefined,
-        stock: tier.stock,
-        maintenance: tier.maintenance,
-      })),
-    }));
+    const visibleProducts = cat.products
+      .filter((p) => !isProductHidden(p))
+      .map((p) => ({
+        ...p,
+        durations: (p.durations ?? []).map((d) => ({
+          ...d,
+          inr_price: d.price,
+          usd_price: d.usd_price,
+          price: computeTierUsdt(d, true),
+        })),
+      }));
 
     res.json({
       status: "success",
@@ -1696,221 +1507,224 @@ export function createApiApp(): express.Express {
       rateMultiplier,
       markupPercent,
       inrPerUsdt,
-      products: transformedProducts,
+      products: visibleProducts,
     });
   });
 
-  // Key Generation in USDT
+  // Generate License Keys
   app.post("/api/store/generate-keys", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const session = req.sessionUser!;
-    if (!storefrontEnabled && session.role !== "admin") {
-      res.status(503).json({
+    await hydrateAppSettingsFromSupabase();
+    const user = req.sessionUser!;
+    if (purchasesLocked) {
+      res.status(403).json({
         status: "error",
-        code: "STOREFRONT_PAUSED",
-        message: "Key generation is temporarily paused by the store administrator.",
+        code: "PURCHASES_LOCKED",
+        message: "Emergency Purchase Lock is ON. Unlock purchases in the Admin Panel before generating keys.",
+      });
+      return;
+    }
+    if (user.role !== "admin" && !storefrontEnabled) {
+      res.status(403).json({
+        status: "error",
+        message: "Key generation is currently paused by the administrator.",
       });
       return;
     }
 
-    const validated = validateBuyInput(req.body ?? {});
-    if (!validated.ok) {
-      res.status(400).json({ status: "error", code: "VALIDATION_ERROR", message: validated.message });
-      return;
-    }
-
-    const catalogData = await fetchCatalogCached(false);
-    if (catalogData.status !== "success" || !Array.isArray(catalogData.products)) {
-      res.json({
+    if (req.body?.confirmPurchase !== true) {
+      res.status(400).json({
         status: "error",
-        message: catalogData.message ?? "Could not verify product catalog before generating keys.",
+        code: "CONFIRMATION_REQUIRED",
+        message: "Please confirm your purchase before generating license keys.",
       });
       return;
     }
 
-    const matchedProduct = catalogData.products.find((p) => Number(p.pid) === validated.productId);
-    if (!matchedProduct || isProductHidden(matchedProduct)) {
-      res.status(404).json({ status: "error", message: "Selected product panel was not found." });
-      return;
-    }
-    if (matchedProduct.is_maintenance) {
-      res.json({
+    const lastAttemptAt = lastPurchaseAttemptByUser.get(user.id) ?? 0;
+    if (Date.now() - lastAttemptAt < PURCHASE_COOLDOWN_MS) {
+      res.status(429).json({
         status: "error",
-        code: "MAINTENANCE",
-        message: `Purchases for ${matchedProduct.name} are temporarily paused for maintenance.`,
+        code: "RATE_LIMITED",
+        message: "Please wait a few seconds before placing another order.",
       });
       return;
     }
 
-    const matchedDuration = matchedProduct.durations?.find(
-      (d) => d.duration.toLowerCase() === validated.duration.toLowerCase(),
+    const productId = Number(req.body?.pid ?? req.body?.productId ?? req.body?.product_id);
+    const durationKey =
+      typeof req.body?.durationKey === "string" ? req.body.durationKey.trim() : "";
+    const durationLabel =
+      typeof req.body?.duration === "string" ? req.body.duration.trim() : "";
+    const androidId =
+      typeof req.body?.android_id === "string"
+        ? req.body.android_id.trim().slice(0, 128)
+        : undefined;
+    const quantity = Math.max(1, Math.min(50, Math.floor(Number(req.body?.quantity ?? 1))));
+
+    if (quantity > maxKeysPerOrder) {
+      res.status(400).json({
+        status: "error",
+        code: "ORDER_QTY_LIMIT",
+        message: `Safety limit: max ${maxKeysPerOrder} ${maxKeysPerOrder === 1 ? "key" : "keys"} per order. Raise limit in Admin Panel if needed.`,
+      });
+      return;
+    }
+
+    if (!Number.isInteger(productId) || productId <= 0 || (!durationKey && !durationLabel)) {
+      res.status(400).json({ status: "error", message: "Select a valid product and duration plan." });
+      return;
+    }
+
+    // Always check fresh live stock right before deducting balance or calling /generate
+    const cat = await fetchCatalogCached(true);
+    if (cat.status !== "success" || !Array.isArray(cat.products)) {
+      res.status(502).json({
+        status: "error",
+        message: cat.message ?? "Catalog service is currently unavailable.",
+      });
+      return;
+    }
+
+    const product = cat.products.find((p) => Number(p.pid) === productId);
+    if (!product || isProductHidden(product)) {
+      res.status(404).json({ status: "error", message: "Selected product is not available." });
+      return;
+    }
+
+    const tier = (product.durations ?? []).find(
+      (d) =>
+        (durationKey && String(d.key) === durationKey) ||
+        (durationLabel && d.duration === durationLabel),
     );
-    if (!matchedDuration) {
-      res.status(404).json({ status: "error", message: "Selected validity duration was not found." });
-      return;
-    }
-    if (matchedDuration.maintenance) {
-      res.json({
-        status: "error",
-        code: "DURATION_MAINTENANCE",
-        message: `The "${matchedDuration.duration}" plan for ${matchedProduct.name} is under maintenance.`,
-      });
-      return;
-    }
-    if (typeof matchedDuration.stock === "number" && matchedDuration.stock < validated.quantity) {
-      res.json({
+    if (!tier || tier.maintenance) {
+      res.status(400).json({
         status: "error",
         code: "OUT_OF_STOCK",
-        message: `Only ${Math.max(0, matchedDuration.stock)} keys remain in stock for ${matchedDuration.duration}.`,
+        message: `${product.name} is temporarily unavailable or under maintenance. No balance was deducted.`,
+      });
+      return;
+    }
+    if (tier.stock <= 0) {
+      res.status(400).json({
+        status: "error",
+        code: "OUT_OF_STOCK",
+        message: `${product.name} (${tier.duration}) is currently out of stock. No balance was deducted.`,
+      });
+      return;
+    }
+    if (tier.stock < 999 && quantity > tier.stock) {
+      res.status(400).json({
+        status: "error",
+        code: "INSUFFICIENT_STOCK",
+        message: `Only ${tier.stock} ${tier.stock === 1 ? "key is" : "keys are"} left in stock for ${product.name} (${tier.duration}). No balance was deducted.`,
       });
       return;
     }
 
-    validated.duration = matchedDuration.duration;
-    const isAdmin = session.role === "admin";
-    const unitUsdt = convertInrToUsdt(matchedDuration.price, true);
-    const totalUsdt = roundUsdt(unitUsdt * validated.quantity);
+    const upstreamProductId = Number(tier.key);
+    const unitCostUsdt = computeTierUsdt(tier, true);
+    const totalCostUsdt = roundUsdt(unitCostUsdt * quantity);
 
-    let customerRecord: CustomerRecord | undefined;
-    let isSupabaseCustomer = false;
-    let supabaseBalance: number | null = null;
-    if (!isAdmin) {
-      if (session.jti.startsWith("sb:") && session.email && session.token) {
-        isSupabaseCustomer = true;
-        const rpcReady = await checkServerSupabaseDeductRpcAvailable(session.token);
-        if (!rpcReady) {
-          res.status(400).json({
-            status: "error",
-            code: "WALLET_DEDUCT_SQL_MISSING",
-            message:
-              "Wallet deduction SQL (deduct_my_wallet) is not installed in Supabase yet. Ask the admin to copy and run the SQL in Admin Panel > Supabase SQL Editor.",
-          });
-          return;
-        }
-        supabaseBalance =
-          (await fetchServerSupabaseWalletBalance(session.email, session.token)) ??
-          session.balance ??
-          0;
-        if (supabaseBalance < totalUsdt) {
-          res.status(400).json({
-            status: "error",
-            code: "INSUFFICIENT_CUSTOMER_BALANCE",
-            message: `Insufficient USDT balance. Required $${totalUsdt.toFixed(2)} USDT, available $${supabaseBalance.toFixed(2)} USDT. Contact your administrator to add funds.`,
-          });
-          return;
-        }
-      } else {
-        customerRecord = customers.get(session.username.toLowerCase());
-        if (!customerRecord) {
-          res.status(401).json({ status: "error", message: "Customer account not found." });
-          return;
-        }
-        if (customerRecord.balance < totalUsdt) {
-          res.status(400).json({
-            status: "error",
-            code: "INSUFFICIENT_CUSTOMER_BALANCE",
-            message: `Insufficient USDT balance. Required $${totalUsdt.toFixed(2)} USDT, available $${customerRecord.balance.toFixed(2)} USDT. Contact your administrator to add funds.`,
-          });
-          return;
-        }
-      }
-    }
-
-    const buyParams: Record<string, string | number> = {
-      action: "buy",
-      product_id: validated.productId,
-      duration: validated.duration,
-      quantity: validated.quantity,
-    };
-    if (validated.androidId) {
-      buyParams.android_id = validated.androidId;
-    }
-
-    const data = await callMswApi<BuyResponse>(buyParams);
-    if (data.status !== "success") {
-      res.json(data);
+    if (totalCostUsdt > maxOrderUsdt) {
+      res.status(400).json({
+        status: "error",
+        code: "ORDER_VALUE_LIMIT",
+        message: `Safety limit: order total ($${totalCostUsdt.toFixed(2)}) exceeds max $${maxOrderUsdt.toFixed(2)} USDT per order.`,
+      });
       return;
     }
 
-    const keys =
-      Array.isArray(data.keys) && data.keys.length > 0
-        ? data.keys.map((k) => String(k))
-        : data.key
-          ? [String(data.key)]
-          : [];
-    const primaryKey = keys[0] ?? "";
+    lastPurchaseAttemptByUser.set(user.id, Date.now());
+    let balanceAfter = user.balance;
 
-    let updatedCustomerBalance: number | undefined = customerRecord?.balance;
-    if (customerRecord) {
-      customerRecord.balance = roundUsdt(Math.max(0, customerRecord.balance - totalUsdt));
-      updatedCustomerBalance = customerRecord.balance;
-    } else if (isSupabaseCustomer && session.token) {
-      const deducted = await deductServerSupabaseWallet(totalUsdt, session.token);
-      updatedCustomerBalance =
-        deducted ?? roundUsdt(Math.max(0, (supabaseBalance ?? 0) - totalUsdt));
+    if (user.role === "customer") {
+      if (user.balance + 0.001 < totalCostUsdt) {
+        res.status(400).json({
+          status: "error",
+          message: `Insufficient wallet balance ($${user.balance.toFixed(2)} USDT available, $${totalCostUsdt.toFixed(2)} USDT required).`,
+        });
+        return;
+      }
+      const adminClient = createSupabaseAdminClient();
+      if (adminClient && user.email) {
+        const nextBal = roundUsdt(Math.max(0, user.balance - totalCostUsdt));
+        await adminClient
+          .from("wallets")
+          .upsert({ email: user.email, username: user.username, balance: nextBal });
+        balanceAfter = nextBal;
+      }
+    } else {
+      const snapshot = await computeAdminBalanceSnapshot();
+      balanceAfter = snapshot.upstreamOk
+        ? roundUsdt(Math.max(0, snapshot.availableAdminUsdt - totalCostUsdt))
+        : 0;
     }
 
+    const buyRes = await generateAdminShopsKeys(upstreamProductId, quantity);
+    if (buyRes.status !== "success" || !Array.isArray(buyRes.keys) || buyRes.keys.length === 0) {
+      res.status(502).json({
+        status: "error",
+        code: buyRes.code,
+        message: buyRes.message ?? "Key provider failed to generate keys.",
+      });
+      return;
+    }
+
+    const orderIdStr = String(buyRes.order_id ?? `ORD-${Date.now()}`);
     const order: DeliveredOrder = {
-      id: crypto.randomUUID(),
-      order_id: String(data.order_id ?? `ORD-${Date.now()}`),
-      product_id: validated.productId,
-      product_name: String(data.product_name ?? matchedProduct.name),
-      duration: String(data.duration ?? validated.duration),
-      quantity: validated.quantity,
-      android_id: validated.androidId,
-      key: primaryKey,
-      keys,
-      unit_price: unitUsdt,
-      total_price: totalUsdt,
-      owner_username: session.username,
-      source: isAdmin ? "admin" : "customer",
+      id: orderIdStr,
+      order_id: orderIdStr,
+      product_id: Number(product.pid),
+      product_name: buyRes.product_name ?? product.name,
+      duration: buyRes.duration ?? tier.duration,
+      quantity,
+      android_id: androidId || undefined,
+      key: buyRes.keys[0] ?? "",
+      keys: buyRes.keys,
+      unit_price: unitCostUsdt,
+      total_price: totalCostUsdt,
+      owner_username: user.username,
+      source: user.role === "admin" ? "admin" : "customer",
       created_at: new Date().toISOString(),
     };
-
     orderLedger.unshift(order);
-    if (orderLedger.length > 200) {
-      orderLedger.pop();
-    }
-    catalogCache = null;
+    const pruned = pruneOrdersToRetention(orderLedger).slice(0, 2000);
+    orderLedger.length = 0;
+    orderLedger.push(...pruned);
+    recordAuditEvent(
+      user.username,
+      "KEY_PURCHASE",
+      `${order.product_name} · ${order.duration} × ${quantity} ($${totalCostUsdt.toFixed(2)})`,
+    );
+    await Promise.all([persistOrderToSupabase(order, user.email), persistAppSettingsToSupabase()]);
 
     res.json({
       status: "success",
+      order,
       order_id: order.order_id,
       product_name: order.product_name,
       duration: order.duration,
-      key: primaryKey,
-      keys,
-      customer_balance: updatedCustomerBalance,
-      remaining_balance:
-        isAdmin && typeof data.remaining_balance === "number"
-          ? roundUsdt((data.remaining_balance / inrPerUsdt) * ADMIN_BALANCE_MULTIPLIER)
-          : undefined,
-      order,
+      key: order.key,
+      keys: order.keys,
+      customer_balance: balanceAfter,
+      remaining_balance: balanceAfter,
     });
   });
 
-  // User's Own Orders
-  app.get("/api/store/orders", requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const session = req.sessionUser!;
-    const filtered =
-      session.role === "admin"
-        ? orderLedger
-        : orderLedger.filter((o) => o.owner_username.toLowerCase() === session.username.toLowerCase());
-    res.json({ status: "success", orders: filtered });
+  app.get("/api/store/orders", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.sessionUser!;
+    const orders = await loadOrdersWithRetention(user);
+    res.json({ status: "success", retentionDays: ORDER_RETENTION_DAYS, orders });
   });
 
-  // --- ADMIN API ROUTES ---
-  app.get("/api/admin/overview", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const [snapshot, catData] = await Promise.all([
-      computeAdminBalanceSnapshot(req.sessionUser?.token),
+  // Admin Overview
+  app.get("/api/admin/overview", requireAdmin, async (_req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase(true);
+    const [snapshot, catData, recentOrders] = await Promise.all([
+      computeAdminBalanceSnapshot(),
       fetchCatalogCached(false),
+      loadOrdersWithRetention(),
     ]);
-
-    const customerList: CustomerSummary[] = Array.from(customers.values()).map((c) => ({
-      username: c.username,
-      balance: c.balance,
-      created_at: c.createdAt,
-      orders_count: orderLedger.filter((o) => o.owner_username.toLowerCase() === c.username.toLowerCase()).length,
-    }));
 
     const catalogProducts: AdminProductItem[] = (catData.products ?? []).map((p) => ({
       pid: Number(p.pid),
@@ -1923,13 +1737,10 @@ export function createApiApp(): express.Express {
       customer_usdt_range: formatPriceRangeUsdt(p, true),
     }));
 
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const supabaseAdminEnabled = Boolean(supabaseUrl && getSupabaseServiceRoleKey());
-
     res.json({
       status: "success",
-      configured: Boolean(getMswApiKey()),
-      supabaseAdminEnabled,
+      configured: Boolean(getResellerApiKey()),
+      supabaseAdminEnabled: Boolean(getSupabaseUrl() && getSupabaseServiceRoleKey()),
       resellerBalance: snapshot.upstreamBalanceResponse,
       resellerBalanceUsdt: snapshot.availableAdminUsdt,
       upstreamBalanceUsdt: snapshot.upstreamAdminUsdt,
@@ -1940,1117 +1751,463 @@ export function createApiApp(): express.Express {
       storefrontEnabled,
       productsCount: catalogProducts.filter((p) => !p.hidden).length,
       catalogProducts,
-      customers: customerList,
-      orders: orderLedger,
+      customers: [],
+      orders: recentOrders,
+      retentionDays: ORDER_RETENTION_DAYS,
+      purchasesLocked,
+      maxKeysPerOrder,
+      maxOrderUsdt,
+      auditLog: adminAuditLog.slice(0, 30),
+      adminOtpStatus: getAdminOtpStatus(),
     });
   });
 
+  // Admin: Extra Safety Settings (Emergency Purchase Lock + Order Limits)
+  app.post("/api/admin/safety-settings", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const actor = req.sessionUser?.username ?? "admin";
+    const changes: string[] = [];
+    if (typeof req.body?.purchasesLocked === "boolean") {
+      purchasesLocked = req.body.purchasesLocked;
+      changes.push(purchasesLocked ? "Purchases LOCKED" : "Purchases UNLOCKED");
+    }
+    if (req.body?.maxKeysPerOrder !== undefined) {
+      const n = Math.floor(Number(req.body.maxKeysPerOrder));
+      if (!Number.isFinite(n) || n < 1 || n > 50) {
+        res.status(400).json({ status: "error", message: "Max keys per order must be between 1 and 50." });
+        return;
+      }
+      maxKeysPerOrder = n;
+      changes.push(`Max qty: ${n}`);
+    }
+    if (req.body?.maxOrderUsdt !== undefined) {
+      const n = roundUsdt(Number(req.body.maxOrderUsdt));
+      if (!Number.isFinite(n) || n < 1 || n > 500) {
+        res.status(400).json({ status: "error", message: "Max order spend must be between $1 and $500 USDT." });
+        return;
+      }
+      maxOrderUsdt = n;
+      changes.push(`Max spend: $${n.toFixed(2)}`);
+    }
+    if (changes.length > 0) {
+      recordAuditEvent(actor, "SAFETY_UPDATE", changes.join(" · "));
+    }
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({
+      status: "success",
+      persisted,
+      purchasesLocked,
+      maxKeysPerOrder,
+      maxOrderUsdt,
+      auditLog: adminAuditLog.slice(0, 30),
+    });
+  });
+
+  // Admin: Supabase Users
   app.get("/api/admin/supabase-users", requireAdmin, async (_req: Request, res: Response) => {
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    if (!supabaseUrl || !serviceKey) {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
       res.json({ status: "success", configured: false, users: [] });
       return;
     }
 
-    try {
-      const [usersRes, walletsRes] = await Promise.all([
-        fetch(`${supabaseUrl}/auth/v1/admin/users?page=1&per_page=200`, {
-          headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-        }),
-        fetch(`${supabaseUrl}/rest/v1/wallets?select=email,username,balance,updated_at`, {
-          headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-        }),
-      ]);
+    const [{ data: listData, error }, { data: walletsData }] = await Promise.all([
+      adminClient.auth.admin.listUsers({ perPage: 200 }),
+      adminClient.from("wallets").select("email, username, balance"),
+    ]);
 
-      if (!usersRes.ok) {
-        const errBody = (await usersRes.json().catch(() => null)) as { msg?: string; message?: string } | null;
-        res.status(502).json({
-          status: "error",
-          message: errBody?.message ?? errBody?.msg ?? "Could not fetch Supabase users.",
-        });
-        return;
-      }
-
-      const usersData = (await usersRes.json()) as { users?: RawSupabaseAdminUser[] };
-      const walletMap = new Map<string, number>();
-      if (walletsRes.ok) {
-        const rows = (await walletsRes.json().catch(() => [])) as Array<{
-          email?: string;
-          balance?: unknown;
-        }>;
-        if (Array.isArray(rows)) {
-          for (const r of rows) {
-            if (typeof r.email === "string") {
-              const bal = Number(r.balance);
-              walletMap.set(r.email.trim().toLowerCase(), Number.isFinite(bal) && bal >= 0 ? roundUsdt(bal) : 0);
-            }
-          }
-        }
-      }
-
-      const formatted: SupabaseAdminUserRecord[] = (usersData.users ?? [])
-        .filter((u): u is RawSupabaseAdminUser & { id: string; email: string } =>
-          Boolean(u.id && u.email),
-        )
-        .map((u) => {
-          const emailLower = u.email.trim().toLowerCase();
-          const metaUser =
-            typeof u.user_metadata?.username === "string" ? u.user_metadata.username.trim() : "";
-          const emailLocal = emailLower.split("@")[0] || "user";
-          const isAdm = isProtectedAdminAccount(emailLower, u.app_metadata, u.user_metadata);
-          const metaBal = Number(u.user_metadata?.balance);
-          const fallbackBal = Number.isFinite(metaBal) && metaBal >= 0 ? roundUsdt(metaBal) : 0;
-          const tgChatId =
-            typeof u.app_metadata?.telegram_chat_id === "string" && u.app_metadata.telegram_chat_id.trim()
-              ? u.app_metadata.telegram_chat_id.trim()
-              : null;
-          return {
-            id: u.id,
-            email: emailLower,
-            username: metaUser || emailLocal,
-            role: (isAdm ? "admin" : "customer") as "admin" | "customer",
-            balance: walletMap.get(emailLower) ?? fallbackBal,
-            banned: isUserCurrentlyBanned(u.banned_until),
-            banned_until: u.banned_until ?? null,
-            telegram_chat_id: tgChatId,
-            created_at: u.created_at ?? new Date().toISOString(),
-            last_sign_in_at: u.last_sign_in_at ?? null,
-          };
-        })
-        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-
-      res.json({ status: "success", configured: true, users: formatted });
-    } catch {
-      res.status(502).json({
-        status: "error",
-        message: "Failed to communicate with Supabase Auth Admin API.",
-      });
-    }
-  });
-
-  app.post("/api/admin/supabase-users", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    if (!supabaseUrl || !serviceKey) {
-      res.status(503).json({
-        status: "error",
-        message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
-      });
+    if (error) {
+      res.status(502).json({ status: "error", message: error.message });
       return;
     }
 
+    const walletMap = new Map<string, number>();
+    for (const w of walletsData ?? []) {
+      walletMap.set(String(w.email).toLowerCase(), roundUsdt(Number(w.balance) || 0));
+    }
+
+    const users = (listData?.users ?? []).map((u) => {
+      const email = (u.email ?? "").toLowerCase();
+      const role = u.app_metadata?.role === "admin" || isAdminEmail(email) ? "admin" : "customer";
+      const banned = Boolean(
+        u.banned_until && new Date(u.banned_until).getTime() > Date.now(),
+      );
+      return {
+        id: u.id,
+        email,
+        username:
+          (typeof u.user_metadata?.username === "string" && u.user_metadata.username) ||
+          email.split("@")[0] ||
+          "user",
+        role,
+        balance: walletMap.get(email) ?? 0,
+        banned,
+        telegram_chat_id:
+          typeof u.app_metadata?.telegram_chat_id === "string"
+            ? u.app_metadata.telegram_chat_id
+            : null,
+        created_at: u.created_at,
+      };
+    });
+
+    res.json({ status: "success", configured: true, users });
+  });
+
+  // Admin: Create Supabase User
+  app.post("/api/admin/supabase-users", requireAdmin, async (req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({
+        status: "error",
+        message: "SUPABASE_SERVICE_ROLE_KEY is not configured.",
+      });
+      return;
+    }
     const identifier = typeof req.body?.identifier === "string" ? req.body.identifier.trim() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
-    const initialBalance = Number(req.body?.balance ?? 0);
-    const rawTelegramChatId =
-      typeof req.body?.telegramChatId === "string" ? req.body.telegramChatId.trim() : "";
-
-    if (rawTelegramChatId && !isValidTelegramChatId(rawTelegramChatId)) {
+    const balance = Math.max(0, roundUsdt(Number(req.body?.balance) || 0));
+    if (!identifier || password.length < 6) {
       res.status(400).json({
         status: "error",
-        message: "Telegram Chat ID must be a numeric ID (5 to 20 digits, e.g. 123456789).",
+        message: "Enter a username/email and a password (min 6 characters).",
       });
       return;
     }
+    const email = resolveLoginEmail(identifier);
+    const username = identifier.includes("@") ? identifier.split("@")[0] : identifier;
 
-    const email = resolveServerLoginEmail(identifier);
-    if (!email || email.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({
-        status: "error",
-        message: "Enter a valid customer email or username (min 3 characters).",
-      });
+    const { data, error } = await adminClient.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: { username },
+      app_metadata: { role: "customer", approval_status: "approved" },
+    });
+    if (error || !data.user) {
+      res.status(400).json({ status: "error", message: error?.message ?? "Could not create user." });
       return;
     }
 
-    const localPart = email.split("@")[0] ?? "";
-    if (localPart.length < 2 || isProtectedAdminAccount(email) || email === req.sessionUser?.email?.toLowerCase()) {
-      res.status(400).json({
-        status: "error",
-        message: "Cannot create or overwrite an administrator account here.",
-      });
-      return;
-    }
-
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({
-        status: "error",
-        message: "Password must be between 6 and 128 characters.",
-      });
-      return;
-    }
-
-    if (!Number.isFinite(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
-      res.status(400).json({
-        status: "error",
-        message: "Initial USDT balance must be between 0 and 100,000.",
-      });
-      return;
-    }
-
-    const displayName = identifier.includes("@") ? localPart : identifier;
-    const roundedBalance = roundUsdt(initialBalance);
-
-    let adminBalanceAfter = 0;
-    if (roundedBalance > 0) {
-      const snapshot = await computeAdminBalanceSnapshot(req.sessionUser?.token);
-      if (!snapshot.upstreamOk) {
-        res.status(400).json({
-          status: "error",
-          message:
-            snapshot.upstreamBalanceResponse.message ??
-            "Upstream admin balance is unavailable ($0.00 USDT). Cannot allocate USDT right now.",
-        });
-        return;
-      }
-      if (roundedBalance > snapshot.availableAdminUsdt) {
-        res.status(400).json({
-          status: "error",
-          code: "INSUFFICIENT_ADMIN_BALANCE",
-          message: `Insufficient admin USDT balance. Available: $${snapshot.availableAdminUsdt.toFixed(2)} USDT, requested: $${roundedBalance.toFixed(2)} USDT.`,
-        });
-        return;
-      }
-      adminBalanceAfter = roundUsdt(snapshot.availableAdminUsdt - roundedBalance);
-    } else {
-      const snapshot = await computeAdminBalanceSnapshot(req.sessionUser?.token);
-      adminBalanceAfter = snapshot.availableAdminUsdt;
-    }
-
-    try {
-      const createRes = await fetch(`${supabaseUrl}/auth/v1/admin/users`, {
-        method: "POST",
-        headers: buildSupabaseServiceHeaders(serviceKey, {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        }),
-        body: JSON.stringify({
-          email,
-          password,
-          email_confirm: true,
-          ...(rawTelegramChatId
-            ? { app_metadata: { telegram_chat_id: rawTelegramChatId } }
-            : {}),
-          user_metadata: {
-            username: displayName,
-            role: "customer",
-            balance: roundedBalance,
-          },
-        }),
-      });
-
-      const createdData = (await createRes.json().catch(() => null)) as
-        | (RawSupabaseAdminUser & { msg?: string; message?: string; error_code?: string })
-        | null;
-
-      if (!createRes.ok || !createdData?.id) {
-        const rawMsg = createdData?.message ?? createdData?.msg ?? "Could not create Supabase user.";
-        const isDuplicate =
-          createRes.status === 422 ||
-          rawMsg.toLowerCase().includes("already") ||
-          createdData?.error_code === "email_exists";
-        res.status(isDuplicate ? 409 : 400).json({
-          status: "error",
-          message: isDuplicate
-            ? `A Supabase account for "${email}" already exists.`
-            : rawMsg,
-        });
-        return;
-      }
-
-      // Provision or top up matching row in public.wallets
-      let walletSynced = false;
-      try {
-        const existingWalletRes = await fetch(
-          `${supabaseUrl}/rest/v1/wallets?email=ilike.${encodeURIComponent(email)}&select=balance&limit=1`,
-          {
-            headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-          },
-        );
-        let nextWalletBalance = roundedBalance;
-        if (existingWalletRes.ok) {
-          const rows = (await existingWalletRes.json().catch(() => [])) as Array<{ balance?: unknown }>;
-          if (Array.isArray(rows) && rows.length > 0) {
-            const existingBal = Number(rows[0]?.balance);
-            if (Number.isFinite(existingBal) && existingBal >= 0) {
-              nextWalletBalance = roundUsdt(existingBal + roundedBalance);
-            }
-          }
-        }
-
-        const upsertRes = await fetch(`${supabaseUrl}/rest/v1/wallets?on_conflict=email`, {
-          method: "POST",
-          headers: buildSupabaseServiceHeaders(serviceKey, {
-            "Content-Type": "application/json",
-            Prefer: "resolution=merge-duplicates",
-          }),
-          body: JSON.stringify({
-            email,
-            username: displayName,
-            balance: nextWalletBalance,
-            updated_at: new Date().toISOString(),
-          }),
-        });
-        walletSynced = upsertRes.ok;
-      } catch {
-        walletSynced = false;
-      }
-
-      res.json({
-        status: "success",
-        walletSynced,
-        adminBalance: adminBalanceAfter,
-        user: {
-          id: createdData.id,
-          email,
-          username: displayName,
-          role: "customer",
-          balance: roundedBalance,
-          banned: false,
-          telegram_chat_id: rawTelegramChatId || null,
-          created_at: createdData.created_at ?? new Date().toISOString(),
-        },
-      });
-    } catch {
-      res.status(502).json({
-        status: "error",
-        message: "Failed to communicate with Supabase Auth Admin API.",
-      });
-    }
+    await adminClient.from("wallets").upsert({ email, username, balance });
+    recordAuditEvent("admin", "USER_CREATED", `${username} ($${balance.toFixed(2)} USDT)`);
+    await persistAppSettingsToSupabase();
+    const snapshot = await computeAdminBalanceSnapshot();
+    res.json({
+      status: "success",
+      user: { id: data.user.id, email, username, role: "customer", balance, banned: false },
+      adminBalance: snapshot.availableAdminUsdt,
+    });
   });
 
-  app.post("/api/admin/supabase-users/:userId/password", requireAdmin, async (req: Request, res: Response) => {
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    if (!supabaseUrl || !serviceKey) {
-      res.status(503).json({
-        status: "error",
-        message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
-      });
+  // Admin: Adjust Supabase Wallet
+  app.post("/api/admin/wallets/adjust", requireAdmin, async (req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is not configured." });
+      return;
+    }
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const username =
+      typeof req.body?.username === "string" ? req.body.username.trim() : email.split("@")[0];
+    const delta = roundUsdt(Number(req.body?.delta) || 0);
+    if (!email || delta === 0) {
+      res.status(400).json({ status: "error", message: "Enter a valid email and non-zero amount." });
       return;
     }
 
-    const userId = typeof req.params.userId === "string" ? req.params.userId.trim() : "";
-    const password = typeof req.body?.password === "string" ? req.body.password : "";
-    if (!/^[0-9a-fA-F-]{36}$/.test(userId)) {
-      res.status(400).json({ status: "error", message: "Invalid user ID." });
+    const { data: existing } = await adminClient
+      .from("wallets")
+      .select("balance")
+      .eq("email", email)
+      .maybeSingle();
+    const curBal = Number(existing?.balance) || 0;
+    const nextBalance = Math.max(0, roundUsdt(curBal + delta));
+
+    const { error } = await adminClient
+      .from("wallets")
+      .upsert({ email, username, balance: nextBalance, updated_at: new Date().toISOString() });
+    if (error) {
+      res.status(502).json({ status: "error", message: error.message });
       return;
     }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({
-        status: "error",
-        message: "New password must be between 6 and 128 characters.",
-      });
-      return;
-    }
 
-    try {
-      const targetRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-        headers: buildSupabaseServiceHeaders(serviceKey),
-      });
-      if (!targetRes.ok) {
-        res.status(404).json({ status: "error", message: "Supabase user not found." });
-        return;
-      }
-      const target = (await targetRes.json()) as RawSupabaseAdminUser;
-      if (isProtectedAdminAccount(target.email, target.app_metadata, target.user_metadata)) {
-        res.status(403).json({ status: "error", message: "Cannot reset an administrator password here." });
-        return;
-      }
-
-      const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-        method: "PUT",
-        headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-        body: JSON.stringify({ password }),
-      });
-      if (!updateRes.ok) {
-        const errBody = (await updateRes.json().catch(() => null)) as { message?: string; msg?: string } | null;
-        res.status(400).json({
-          status: "error",
-          message: errBody?.message ?? errBody?.msg ?? "Could not update user password.",
-        });
-        return;
-      }
-
-      res.json({ status: "success" });
-    } catch {
-      res.status(502).json({ status: "error", message: "Failed to reach Supabase Auth Admin API." });
-    }
+    recordAuditEvent(
+      "admin",
+      "WALLET_ADJUST",
+      `${username}: ${delta >= 0 ? "+" : ""}$${delta.toFixed(2)} → $${nextBalance.toFixed(2)}`,
+    );
+    await persistAppSettingsToSupabase();
+    const snapshot = await computeAdminBalanceSnapshot();
+    res.json({
+      status: "success",
+      balance: nextBalance,
+      adminBalance: snapshot.availableAdminUsdt,
+    });
   });
 
-  app.post("/api/admin/supabase-users/:userId/ban", requireAdmin, async (req: Request, res: Response) => {
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    if (!supabaseUrl || !serviceKey) {
-      res.status(503).json({
-        status: "error",
-        message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
-      });
+  // Admin: Pending Signups Queue
+  app.get("/api/admin/pending-signups", requireAdmin, async (_req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const adminClient = createSupabaseAdminClient();
+    const settings = getRegistrationSettings();
+    if (!adminClient) {
+      res.json({ status: "success", configured: false, settings, pending: [] });
+      return;
+    }
+    const { data: listData, error } = await adminClient.auth.admin.listUsers({ perPage: 200 });
+    if (error) {
+      res.status(502).json({ status: "error", message: error.message });
+      return;
+    }
+    const pending = (listData?.users ?? [])
+      .filter((u) => u.app_metadata?.approval_status === "pending")
+      .map((u) => ({
+        id: u.id,
+        email: u.email ?? "",
+        username: String(u.user_metadata?.username ?? u.email?.split("@")[0] ?? "user"),
+        utr: String(u.app_metadata?.payment_utr ?? ""),
+        feeInr: Number(u.app_metadata?.payment_fee_inr ?? settings.feeInr),
+        bonusUsdt: Number(u.app_metadata?.bonus_usdt ?? settings.bonusUsdt),
+        submittedAt: String(u.app_metadata?.submitted_at ?? u.created_at),
+      }));
+
+    res.json({ status: "success", configured: true, settings, pending });
+  });
+
+  app.post("/api/admin/registration-settings", requireAdmin, async (req: Request, res: Response) => {
+    const next = {
+      upiId: typeof req.body?.upiId === "string" ? req.body.upiId.trim() : "",
+      upiName:
+        (typeof req.body?.upiName === "string" && req.body.upiName.trim()) || "REZZEX",
+      feeInr: Math.max(1, Math.round(Number(req.body?.feeInr) || 250)),
+      bonusUsdt: Math.max(0, roundUsdt(Number(req.body?.bonusUsdt) || 10)),
+    };
+    regSettingsOverride = next;
+    recordAuditEvent("admin", "UPI_SETTINGS", `Fee ₹${next.feeInr} → $${next.bonusUsdt.toFixed(2)}`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, settings: next });
+  });
+
+  app.post("/api/admin/pending-signups/:id/approve", requireAdmin, async (req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is required." });
+      return;
+    }
+    const userId = String(req.params.id ?? "").trim();
+    const { data: userRes, error: fetchErr } = await adminClient.auth.admin.getUserById(userId);
+    if (fetchErr || !userRes?.user) {
+      res.status(404).json({ status: "error", message: fetchErr?.message ?? "Pending user not found." });
+      return;
+    }
+    const u = userRes.user;
+    const email = (u.email ?? "").trim().toLowerCase();
+    const username = String(u.user_metadata?.username ?? email.split("@")[0] ?? "user");
+    const bonusUsdt = roundUsdt(Number(u.app_metadata?.bonus_usdt ?? getRegistrationSettings().bonusUsdt));
+
+    const { error: updateErr } = await adminClient.auth.admin.updateUserById(userId, {
+      ban_duration: "none",
+      app_metadata: { ...(u.app_metadata ?? {}), approval_status: "approved" },
+    });
+    if (updateErr) {
+      res.status(502).json({ status: "error", message: updateErr.message });
+      return;
+    }
+    const { error: walletErr } = await adminClient
+      .from("wallets")
+      .upsert({ email, username, balance: bonusUsdt, updated_at: new Date().toISOString() });
+    if (walletErr) {
+      res.status(502).json({ status: "error", message: walletErr.message });
       return;
     }
 
-    const userId = typeof req.params.userId === "string" ? req.params.userId.trim() : "";
+    recordAuditEvent("admin", "SIGNUP_APPROVED", `${username} ($${bonusUsdt.toFixed(2)} USDT)`);
+    await persistAppSettingsToSupabase();
+    const snapshot = await computeAdminBalanceSnapshot();
+    res.json({
+      status: "success",
+      approvedEmail: email,
+      bonusUsdt,
+      adminBalance: snapshot.availableAdminUsdt,
+    });
+  });
+
+  app.post("/api/admin/pending-signups/:id/reject", requireAdmin, async (req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is required." });
+      return;
+    }
+    const userId = String(req.params.id ?? "").trim();
+    const { error } = await adminClient.auth.admin.deleteUser(userId);
+    if (error) {
+      res.status(502).json({ status: "error", message: error.message });
+      return;
+    }
+    recordAuditEvent("admin", "SIGNUP_REJECTED", `User ID ${userId}`);
+    await persistAppSettingsToSupabase();
+    res.json({ status: "success" });
+  });
+
+  // Admin: Ban / Unban / Delete Supabase User
+  app.post("/api/admin/supabase-users/:id/ban", requireAdmin, async (req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is required." });
+      return;
+    }
+    const userId = String(req.params.id ?? "");
     const banned = Boolean(req.body?.banned);
-    if (!/^[0-9a-fA-F-]{36}$/.test(userId)) {
-      res.status(400).json({ status: "error", message: "Invalid user ID." });
+    const { error } = await adminClient.auth.admin.updateUserById(userId, {
+      ban_duration: banned ? "876000h" : "none",
+    });
+    if (error) {
+      res.status(502).json({ status: "error", message: error.message });
       return;
     }
-
-    try {
-      const targetRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-        headers: buildSupabaseServiceHeaders(serviceKey),
-      });
-      if (!targetRes.ok) {
-        res.status(404).json({ status: "error", message: "Supabase user not found." });
-        return;
-      }
-      const target = (await targetRes.json()) as RawSupabaseAdminUser;
-      if (isProtectedAdminAccount(target.email, target.app_metadata, target.user_metadata)) {
-        res.status(403).json({ status: "error", message: "Cannot suspend an administrator account." });
-        return;
-      }
-
-      const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-        method: "PUT",
-        headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-        body: JSON.stringify({ ban_duration: banned ? "876000h" : "none" }),
-      });
-      if (!updateRes.ok) {
-        const errBody = (await updateRes.json().catch(() => null)) as { message?: string; msg?: string } | null;
-        res.status(400).json({
-          status: "error",
-          message: errBody?.message ?? errBody?.msg ?? "Could not update user suspension status.",
-        });
-        return;
-      }
-
-      res.json({ status: "success", banned });
-    } catch {
-      res.status(502).json({ status: "error", message: "Failed to reach Supabase Auth Admin API." });
-    }
+    recordAuditEvent("admin", banned ? "USER_BANNED" : "USER_UNBANNED", `User ID ${userId}`);
+    await persistAppSettingsToSupabase();
+    res.json({ status: "success", banned });
   });
 
-  app.delete("/api/admin/supabase-users/:userId", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    if (!supabaseUrl || !serviceKey) {
-      res.status(503).json({
-        status: "error",
-        message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
-      });
+  app.delete("/api/admin/supabase-users/:id", requireAdmin, async (req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is required." });
       return;
     }
-
-    const userId = typeof req.params.userId === "string" ? req.params.userId.trim() : "";
-    if (!/^[0-9a-fA-F-]{36}$/.test(userId)) {
-      res.status(400).json({ status: "error", message: "Invalid user ID." });
+    const userId = String(req.params.id ?? "");
+    const { data: uData } = await adminClient.auth.admin.getUserById(userId);
+    if (uData?.user?.email) {
+      await adminClient.from("wallets").delete().eq("email", uData.user.email.toLowerCase());
+    }
+    const { error } = await adminClient.auth.admin.deleteUser(userId);
+    if (error) {
+      res.status(502).json({ status: "error", message: error.message });
       return;
     }
-
-    try {
-      const targetRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-        headers: buildSupabaseServiceHeaders(serviceKey),
-      });
-      if (!targetRes.ok) {
-        res.status(404).json({ status: "error", message: "Supabase user not found." });
-        return;
-      }
-      const target = (await targetRes.json()) as RawSupabaseAdminUser;
-      if (
-        isProtectedAdminAccount(target.email, target.app_metadata, target.user_metadata) ||
-        (target.email && target.email.toLowerCase() === req.sessionUser?.email?.toLowerCase())
-      ) {
-        res.status(403).json({ status: "error", message: "Cannot delete an administrator account." });
-        return;
-      }
-
-      const delRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-        method: "DELETE",
-        headers: buildSupabaseServiceHeaders(serviceKey),
-      });
-      if (!delRes.ok) {
-        const errBody = (await delRes.json().catch(() => null)) as { message?: string; msg?: string } | null;
-        res.status(400).json({
-          status: "error",
-          message: errBody?.message ?? errBody?.msg ?? "Could not delete Supabase user.",
-        });
-        return;
-      }
-
-      if (target.email) {
-        await fetch(
-          `${supabaseUrl}/rest/v1/wallets?email=ilike.${encodeURIComponent(target.email.toLowerCase())}`,
-          {
-            method: "DELETE",
-            headers: buildSupabaseServiceHeaders(serviceKey),
-          },
-        ).catch(() => null);
-      }
-
-      res.json({ status: "success" });
-    } catch {
-      res.status(502).json({ status: "error", message: "Failed to reach Supabase Auth Admin API." });
-    }
+    recordAuditEvent("admin", "USER_DELETED", uData?.user?.email ?? `User ID ${userId}`);
+    await persistAppSettingsToSupabase();
+    res.json({ status: "success" });
   });
 
-  // Telegram Bot OTP Status, Test Message & Per-User Chat ID Assignment
-  app.get("/api/admin/telegram-status", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  // Admin: Telegram Status & Test
+  app.get("/api/admin/telegram-status", requireAdmin, async (_req: Request, res: Response) => {
     const botToken = getTelegramBotToken();
-    const adminEnvChatId = getAdminEnvTelegramChatId() || null;
-    const jti = req.sessionUser?.jti ?? "";
-    const currentAdminUserId = jti.startsWith("sb:") ? jti.slice(3) : null;
-    const currentAdminEmail = req.sessionUser?.email ?? null;
-    let currentAdminTelegramChatId: string | null = null;
-
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    if (supabaseUrl && serviceKey && currentAdminUserId) {
-      const adminRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${currentAdminUserId}`, {
-        headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-      }).catch(() => null);
-      if (adminRes?.ok) {
-        const adminObj = (await adminRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
-        const saved =
-          typeof adminObj?.app_metadata?.telegram_chat_id === "string"
-            ? adminObj.app_metadata.telegram_chat_id.trim()
-            : "";
-        currentAdminTelegramChatId = saved || null;
-      }
-    }
-    if (!currentAdminTelegramChatId && currentAdminEmail) {
-      currentAdminTelegramChatId =
-        fallbackTelegramChatIds.get(currentAdminEmail.trim().toLowerCase()) ?? null;
-    }
-    const fallbackChatIds = Object.fromEntries(fallbackTelegramChatIds.entries());
-
+    const adminEnvChatId = getAdminEnvTelegramChatId();
     if (!botToken) {
       res.json({
         status: "success",
         configured: false,
         botUsername: null,
         botName: null,
-        adminEnvChatId,
-        currentAdminUserId,
-        currentAdminEmail,
-        currentAdminTelegramChatId,
-        fallbackChatIds,
+        adminEnvChatId: adminEnvChatId || null,
       });
       return;
     }
-
-    const tg = await callTelegramBotApi<{ username?: string; first_name?: string }>(botToken, "getMe");
-    if (!tg.ok) {
+    const me = await callTelegramBotApi<{ username?: string; first_name?: string }>(botToken, "getMe");
+    if (!me.ok) {
       res.json({
         status: "success",
         configured: false,
-        error: tg.message,
         botUsername: null,
         botName: null,
-        adminEnvChatId,
-        currentAdminUserId,
-        currentAdminEmail,
-        currentAdminTelegramChatId,
-        fallbackChatIds,
+        adminEnvChatId: adminEnvChatId || null,
+        error: me.message,
       });
       return;
     }
-
     res.json({
       status: "success",
       configured: true,
-      botUsername: tg.result?.username ? `@${tg.result.username}` : null,
-      botName: tg.result?.first_name ?? null,
-      adminEnvChatId,
-      currentAdminUserId,
-      currentAdminEmail,
-      currentAdminTelegramChatId,
-      fallbackChatIds,
-    });
-  });
-
-  app.post("/api/admin/telegram-assign", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
-    const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
-    const providedUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
-
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ status: "error", message: "Enter a valid account email." });
-      return;
-    }
-    if (chatId && !isValidTelegramChatId(chatId)) {
-      res.status(400).json({
-        status: "error",
-        message: "Telegram Chat ID must be a numeric ID (5 to 20 digits, e.g. 6530110763).",
-      });
-      return;
-    }
-
-    const callerEmail = (req.sessionUser?.email ?? "").trim().toLowerCase();
-    const isSelf = Boolean(callerEmail && email === callerEmail);
-    if (isProtectedAdminAccount(email) && !isSelf) {
-      res.status(403).json({ status: "error", message: "Cannot modify another administrator account." });
-      return;
-    }
-
-    const { supabaseUrl } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    if (supabaseUrl && serviceKey) {
-      try {
-        let targetUser: RawSupabaseAdminUser | null = null;
-        if (/^[0-9a-fA-F-]{36}$/.test(providedUserId)) {
-          const directRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${providedUserId}`, {
-            headers: buildSupabaseServiceHeaders(serviceKey),
-          });
-          if (directRes.ok) {
-            targetUser = (await directRes.json().catch(() => null)) as RawSupabaseAdminUser | null;
-          }
-        }
-        if (!targetUser) {
-          const listRes = await fetch(`${supabaseUrl}/auth/v1/admin/users?page=1&per_page=200`, {
-            headers: buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" }),
-          });
-          if (listRes.ok) {
-            const listJson = (await listRes.json().catch(() => null)) as {
-              users?: RawSupabaseAdminUser[];
-            } | null;
-            targetUser =
-              (listJson?.users ?? []).find((u) => (u.email ?? "").trim().toLowerCase() === email) ?? null;
-          }
-        }
-
-        if (targetUser?.id) {
-          const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${targetUser.id}`, {
-            method: "PUT",
-            headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-            body: JSON.stringify({
-              app_metadata: {
-                ...(targetUser.app_metadata ?? {}),
-                telegram_chat_id: chatId || null,
-                telegram_otp_pending: null,
-              },
-            }),
-          });
-          if (!updateRes.ok) {
-            const errBody = (await updateRes.json().catch(() => null)) as {
-              message?: string;
-              msg?: string;
-            } | null;
-            res.status(400).json({
-              status: "error",
-              message: errBody?.message ?? errBody?.msg ?? "Could not save Telegram Chat ID in Supabase.",
-            });
-            return;
-          }
-          fallbackTelegramChatIds.delete(email);
-          res.json({
-            status: "success",
-            telegram_chat_id: chatId || null,
-            persistence: "supabase",
-          });
-          return;
-        }
-      } catch {
-        res.status(502).json({
-          status: "error",
-          message: "Failed to communicate with Supabase Auth Admin API.",
-        });
-        return;
-      }
-    }
-
-    if (chatId) {
-      fallbackTelegramChatIds.set(email, chatId);
-    } else {
-      fallbackTelegramChatIds.delete(email);
-    }
-    res.json({
-      status: "success",
-      telegram_chat_id: chatId || null,
-      persistence: "session",
+      botUsername: me.result?.username ?? null,
+      botName: me.result?.first_name ?? null,
+      adminEnvChatId: adminEnvChatId || null,
     });
   });
 
   app.post("/api/admin/telegram-test", requireAdmin, async (req: Request, res: Response) => {
     const botToken = getTelegramBotToken();
-    if (!botToken) {
-      res.status(503).json({
-        status: "error",
-        message: "TELEGRAM_BOT_TOKEN is not configured in server environment variables.",
-      });
-      return;
-    }
-
     const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
-    if (!isValidTelegramChatId(chatId)) {
-      res.status(400).json({
-        status: "error",
-        message: "Enter a valid numeric Telegram Chat ID (e.g. 123456789).",
-      });
+    if (!botToken) {
+      res.status(503).json({ status: "error", message: "TELEGRAM_BOT_TOKEN is not configured." });
       return;
     }
-
-    const tg = await callTelegramBotApi(botToken, "sendMessage", {
+    if (!/^[0-9]{5,20}$/.test(chatId)) {
+      res.status(400).json({ status: "error", message: "Enter a valid numeric Telegram Chat ID." });
+      return;
+    }
+    const sent = await callTelegramBotApi(botToken, "sendMessage", {
       chat_id: chatId,
-      text: "REZZEXLICENCEDASHBOARD Test Message\n\nTelegram Bot OTP delivery is connected and working for this Chat ID.",
+      text: "REZZEXLICENCEDASHBOARD test notification: Telegram bot is connected.",
     });
-
-    if (!tg.ok) {
-      res.status(502).json({
-        status: "error",
-        message: tg.message ?? "Could not send test message to Telegram.",
-      });
+    if (!sent.ok) {
+      res.status(502).json({ status: "error", message: sent.message ?? "Could not send test message." });
       return;
     }
-
     res.json({ status: "success" });
   });
 
-  app.post(
-    "/api/admin/supabase-users/:userId/telegram",
-    requireAdmin,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const { supabaseUrl } = getSupabaseServerConfig();
-      const serviceKey = getSupabaseServiceRoleKey();
-      if (!supabaseUrl || !serviceKey) {
-        res.status(503).json({
-          status: "error",
-          message: "SUPABASE_SERVICE_ROLE_KEY is not configured in server environment variables.",
-        });
-        return;
-      }
-
-      const userId = typeof req.params.userId === "string" ? req.params.userId.trim() : "";
-      const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
-      if (!/^[0-9a-fA-F-]{36}$/.test(userId)) {
-        res.status(400).json({ status: "error", message: "Invalid user ID." });
-        return;
-      }
-      if (chatId && !isValidTelegramChatId(chatId)) {
-        res.status(400).json({
-          status: "error",
-          message: "Telegram Chat ID must be a numeric ID (5 to 20 digits, e.g. 123456789).",
-        });
-        return;
-      }
-
-      try {
-        const targetRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-          headers: buildSupabaseServiceHeaders(serviceKey),
-        });
-        if (!targetRes.ok) {
-          res.status(404).json({ status: "error", message: "Supabase user not found." });
-          return;
-        }
-        const target = (await targetRes.json()) as RawSupabaseAdminUser;
-        const isTargetAdmin = isProtectedAdminAccount(
-          target.email,
-          target.app_metadata,
-          target.user_metadata,
-        );
-        const isSelf =
-          Boolean(target.email) &&
-          target.email!.toLowerCase() === (req.sessionUser?.email ?? "").toLowerCase();
-
-        if (isTargetAdmin && !isSelf) {
-          res.status(403).json({
-            status: "error",
-            message: "Cannot modify another administrator account.",
-          });
-          return;
-        }
-
-        const nextAppMeta: Record<string, unknown> = {
-          ...(target.app_metadata ?? {}),
-          telegram_chat_id: chatId || null,
-          telegram_otp_pending: null,
-        };
-
-        const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${userId}`, {
-          method: "PUT",
-          headers: buildSupabaseServiceHeaders(serviceKey, { "Content-Type": "application/json" }),
-          body: JSON.stringify({ app_metadata: nextAppMeta }),
-        });
-
-        if (!updateRes.ok) {
-          const errBody = (await updateRes.json().catch(() => null)) as {
-            message?: string;
-            msg?: string;
-          } | null;
-          res.status(400).json({
-            status: "error",
-            message: errBody?.message ?? errBody?.msg ?? "Could not update Telegram Chat ID.",
-          });
-          return;
-        }
-
-        res.json({
-          status: "success",
-          telegram_chat_id: chatId || null,
-        });
-      } catch {
-        res.status(502).json({
-          status: "error",
-          message: "Failed to reach Supabase Auth Admin API.",
-        });
-      }
-    },
-  );
-
-  // Server-enforced Supabase wallet credit/deduct with admin balance deduction
-  app.post("/api/admin/wallets/adjust", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
-    const providedName = typeof req.body?.username === "string" ? req.body.username.trim() : "";
-    const rawDelta = Number(req.body?.delta);
-
-    if (!email || email.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ status: "error", message: "Enter a valid customer email." });
-      return;
-    }
-    if (isProtectedAdminAccount(email) || email === req.sessionUser?.email?.toLowerCase()) {
-      res.status(403).json({ status: "error", message: "Cannot adjust an administrator wallet here." });
-      return;
-    }
-    const allowZeroInit = Boolean(req.body?.allowZeroInit);
-    if (!Number.isFinite(rawDelta) || Math.abs(rawDelta) > 100000 || (!allowZeroInit && rawDelta === 0)) {
-      res.status(400).json({ status: "error", message: "Provide a valid non-zero USDT amount." });
-      return;
-    }
-
-    const delta = roundUsdt(rawDelta);
-    if (!allowZeroInit && delta === 0) {
-      res.status(400).json({ status: "error", message: "USDT amount is too small." });
-      return;
-    }
-
-    const { supabaseUrl, supabaseAnonKey } = getSupabaseServerConfig();
-    const serviceKey = getSupabaseServiceRoleKey();
-    const adminToken = req.sessionUser?.token;
-    if (!supabaseUrl || (!serviceKey && (!adminToken || !supabaseAnonKey))) {
-      res.status(503).json({
-        status: "error",
-        message: "Supabase wallet configuration is missing on the server.",
-      });
-      return;
-    }
-
-    const readHeaders: Record<string, string> = serviceKey
-      ? buildSupabaseServiceHeaders(serviceKey, { Accept: "application/json" })
-      : {
-          Authorization: `Bearer ${adminToken!}`,
-          apikey: supabaseAnonKey,
-          Accept: "application/json",
-        };
-    const writeHeaders: Record<string, string> = serviceKey
-      ? buildSupabaseServiceHeaders(serviceKey, {
-          "Content-Type": "application/json",
-          Prefer: "resolution=merge-duplicates",
-        })
-      : {
-          Authorization: `Bearer ${adminToken!}`,
-          apikey: supabaseAnonKey,
-          "Content-Type": "application/json",
-          Prefer: "resolution=merge-duplicates",
-        };
-
-    try {
-      const snapshot = await computeAdminBalanceSnapshot(adminToken);
-      if (delta > 0) {
-        if (!snapshot.upstreamOk) {
-          res.status(400).json({
-            status: "error",
-            message:
-              snapshot.upstreamBalanceResponse.message ??
-              "Upstream admin balance is unavailable ($0.00 USDT). Cannot add customer balance right now.",
-          });
-          return;
-        }
-        if (delta > snapshot.availableAdminUsdt) {
-          res.status(400).json({
-            status: "error",
-            code: "INSUFFICIENT_ADMIN_BALANCE",
-            message: `Insufficient admin USDT balance. Available: $${snapshot.availableAdminUsdt.toFixed(2)} USDT, requested: $${delta.toFixed(2)} USDT.`,
-          });
-          return;
-        }
-      }
-
-      const existingRes = await fetch(
-        `${supabaseUrl}/rest/v1/wallets?email=ilike.${encodeURIComponent(email)}&select=email,username,balance&limit=1`,
-        { headers: readHeaders },
-      );
-      if (!existingRes.ok) {
-        const errBody = (await existingRes.json().catch(() => null)) as {
-          code?: string;
-          message?: string;
-        } | null;
-        res.status(400).json({
-          status: "error",
-          code: errBody?.code,
-          message: errBody?.message ?? "Could not read customer wallet from Supabase.",
-        });
-        return;
-      }
-
-      const rows = (await existingRes.json().catch(() => [])) as Array<{
-        email?: string;
-        username?: string;
-        balance?: unknown;
-      }>;
-      const existing = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
-      const currentBal =
-        existing && Number.isFinite(Number(existing.balance))
-          ? roundUsdt(Math.max(0, Number(existing.balance)))
-          : 0;
-      const nextBalance = Math.max(0, roundUsdt(currentBal + delta));
-      const actualChange = roundUsdt(nextBalance - currentBal);
-      const displayName =
-        providedName ||
-        (typeof existing?.username === "string" && existing.username.trim()
-          ? existing.username.trim()
-          : email.split("@")[0] || "customer");
-
-      const upsertRes = await fetch(`${supabaseUrl}/rest/v1/wallets?on_conflict=email`, {
-        method: "POST",
-        headers: writeHeaders,
-        body: JSON.stringify({
-          email,
-          username: displayName,
-          balance: nextBalance,
-          updated_at: new Date().toISOString(),
-        }),
-      });
-
-      if (!upsertRes.ok) {
-        const errBody = (await upsertRes.json().catch(() => null)) as {
-          code?: string;
-          message?: string;
-        } | null;
-        res.status(400).json({
-          status: "error",
-          code: errBody?.code,
-          message: errBody?.message ?? "Could not update customer wallet in Supabase.",
-        });
-        return;
-      }
-
-      const adminBalance = snapshot.upstreamOk
-        ? Math.max(0, roundUsdt(snapshot.availableAdminUsdt - actualChange))
-        : 0;
-
-      res.json({
-        status: "success",
-        email,
-        balance: nextBalance,
-        adminBalance,
-      });
-    } catch {
-      res.status(502).json({
-        status: "error",
-        message: "Failed to communicate with Supabase wallets table.",
-      });
-    }
-  });
-
-  app.post("/api/admin/customers", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
-    const password = typeof req.body?.password === "string" ? req.body.password : "";
-    const initialBalance = Number(req.body?.balance ?? 0);
-
-    if (!rawUser || rawUser.length < 3 || rawUser.length > 32 || !/^[a-zA-Z0-9._-]+$/.test(rawUser)) {
-      res.status(400).json({
-        status: "error",
-        message: "Username must be 3–32 characters (letters, numbers, dots, underscores, or hyphens).",
-      });
-      return;
-    }
-
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({
-        status: "error",
-        message: "Password must be between 6 and 128 characters.",
-      });
-      return;
-    }
-
-    if (!Number.isFinite(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
-      res.status(400).json({
-        status: "error",
-        message: "Initial USDT balance must be between 0 and 100,000.",
-      });
-      return;
-    }
-
-    const key = rawUser.toLowerCase();
-    if (customers.has(key) || key === "admin" || key === getAdminUsername().toLowerCase()) {
-      res.status(409).json({
-        status: "error",
-        message: `Customer "${rawUser}" already exists.`,
-      });
-      return;
-    }
-
-    const roundedInit = roundUsdt(initialBalance);
-    const snapshot = await computeAdminBalanceSnapshot(req.sessionUser?.token);
-    if (roundedInit > 0) {
-      if (!snapshot.upstreamOk) {
-        res.status(400).json({
-          status: "error",
-          message:
-            snapshot.upstreamBalanceResponse.message ??
-            "Upstream admin balance is unavailable ($0.00 USDT). Cannot allocate USDT right now.",
-        });
-        return;
-      }
-      if (roundedInit > snapshot.availableAdminUsdt) {
-        res.status(400).json({
-          status: "error",
-          code: "INSUFFICIENT_ADMIN_BALANCE",
-          message: `Insufficient admin USDT balance. Available: $${snapshot.availableAdminUsdt.toFixed(2)} USDT, requested: $${roundedInit.toFixed(2)} USDT.`,
-        });
-        return;
-      }
-    }
-
-    const { salt, hash } = hashSecret(password);
-    const record: CustomerRecord = {
-      username: rawUser,
-      salt,
-      passwordHash: hash,
-      balance: roundedInit,
-      createdAt: new Date().toISOString(),
-    };
-    customers.set(key, record);
-
-    res.json({
-      status: "success",
-      adminBalance: Math.max(0, roundUsdt(snapshot.availableAdminUsdt - roundedInit)),
-      customer: {
-        username: record.username,
-        balance: record.balance,
-        created_at: record.createdAt,
-        orders_count: 0,
-      },
-    });
-  });
-
-  app.post("/api/admin/customers/credit", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-    const rawUser = typeof req.body?.username === "string" ? req.body.username.trim() : "";
-    const amount = Number(req.body?.amount);
-    const record = customers.get(rawUser.toLowerCase());
-    if (!record) {
-      res.status(404).json({ status: "error", message: "Customer account not found." });
-      return;
-    }
-    if (!Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 100000) {
-      res.status(400).json({ status: "error", message: "Provide a valid USDT amount." });
-      return;
-    }
-
-    const roundedAmount = roundUsdt(amount);
-    const snapshot = await computeAdminBalanceSnapshot(req.sessionUser?.token);
-    if (roundedAmount > 0) {
-      if (!snapshot.upstreamOk) {
-        res.status(400).json({
-          status: "error",
-          message:
-            snapshot.upstreamBalanceResponse.message ??
-            "Upstream admin balance is unavailable ($0.00 USDT). Cannot add balance right now.",
-        });
-        return;
-      }
-      if (roundedAmount > snapshot.availableAdminUsdt) {
-        res.status(400).json({
-          status: "error",
-          code: "INSUFFICIENT_ADMIN_BALANCE",
-          message: `Insufficient admin USDT balance. Available: $${snapshot.availableAdminUsdt.toFixed(2)} USDT, requested: $${roundedAmount.toFixed(2)} USDT.`,
-        });
-        return;
-      }
-    }
-
-    const previousBal = record.balance;
-    record.balance = roundUsdt(Math.max(0, record.balance + roundedAmount));
-    const actualChange = roundUsdt(record.balance - previousBal);
-    const adminBalance = snapshot.upstreamOk
-      ? Math.max(0, roundUsdt(snapshot.availableAdminUsdt - actualChange))
-      : 0;
-
-    res.json({
-      status: "success",
-      username: record.username,
-      balance: record.balance,
-      adminBalance,
-    });
-  });
-
-  app.delete("/api/admin/customers/:username", requireAdmin, (req: Request, res: Response) => {
-    const rawUser = typeof req.params.username === "string" ? req.params.username.trim().toLowerCase() : "";
-    if (!customers.has(rawUser)) {
-      res.status(404).json({ status: "error", message: "Customer account not found." });
-      return;
-    }
-    customers.delete(rawUser);
-    res.json({ status: "success" });
-  });
-
-  app.post("/api/admin/rate-multiplier", requireAdmin, (req: Request, res: Response) => {
-    const nextMultiplier = Number(req.body?.rateMultiplier);
-    if (!Number.isFinite(nextMultiplier) || nextMultiplier < 0.1 || nextMultiplier > 100) {
+  // Admin: Pricing & Storefront Controls
+  app.post("/api/admin/rate-multiplier", requireAdmin, async (req: Request, res: Response) => {
+    const val = Number(req.body?.rateMultiplier ?? req.body?.multiplier);
+    if (!Number.isFinite(val) || val < 0.1 || val > 100) {
       res.status(400).json({ status: "error", message: "Rate multiplier must be between 0.1 and 100." });
       return;
     }
-    rateMultiplier = Math.round(nextMultiplier * 100) / 100;
-    res.json({ status: "success", rateMultiplier });
+    rateMultiplier = Math.round(val * 100) / 100;
+    recordAuditEvent("admin", "PRICE_UPDATE", `Multiplier → ${rateMultiplier}x`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, rateMultiplier });
   });
 
-  app.post("/api/admin/products/visibility", requireAdmin, (req: Request, res: Response) => {
-    const productId = Number(req.body?.productId);
+  app.post("/api/admin/markup", requireAdmin, async (req: Request, res: Response) => {
+    const val = Number(req.body?.markupPercent);
+    if (!Number.isFinite(val) || val < 0 || val > 500) {
+      res.status(400).json({ status: "error", message: "Markup must be between 0% and 500%." });
+      return;
+    }
+    markupPercent = Math.round(val * 100) / 100;
+    recordAuditEvent("admin", "PRICE_UPDATE", `Markup → ${markupPercent}%`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, markupPercent });
+  });
+
+  app.post("/api/admin/currency-rate", requireAdmin, async (req: Request, res: Response) => {
+    const val = Number(req.body?.inrPerUsdt);
+    if (!Number.isFinite(val) || val < 1 || val > 10000) {
+      res.status(400).json({ status: "error", message: "INR per USDT must be between 1 and 10000." });
+      return;
+    }
+    inrPerUsdt = Math.round(val * 100) / 100;
+    recordAuditEvent("admin", "PRICE_UPDATE", `INR/USDT → ₹${inrPerUsdt}`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, inrPerUsdt });
+  });
+
+  app.post("/api/admin/store-toggle", requireAdmin, async (req: Request, res: Response) => {
+    storefrontEnabled = Boolean(req.body?.enabled);
+    recordAuditEvent("admin", "STORE_STATUS", storefrontEnabled ? "Storefront LIVE" : "Storefront PAUSED");
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, storefrontEnabled });
+  });
+
+  app.post("/api/admin/products/visibility", requireAdmin, async (req: Request, res: Response) => {
+    const pid = Number(req.body?.productId ?? req.body?.pid);
     const hidden = Boolean(req.body?.hidden);
-    if (!Number.isInteger(productId) || productId <= 0) {
-      res.status(400).json({ status: "error", message: "Provide a valid product ID." });
+    if (!Number.isInteger(pid) || pid <= 0) {
+      res.status(400).json({ status: "error", message: "Invalid product ID." });
       return;
     }
     if (hidden) {
-      hiddenProductIds.add(productId);
-      restoredProductIds.delete(productId);
+      hiddenProductIds.add(pid);
+      restoredProductIds.delete(pid);
     } else {
-      hiddenProductIds.delete(productId);
-      restoredProductIds.add(productId);
+      hiddenProductIds.delete(pid);
+      restoredProductIds.add(pid);
     }
-    res.json({ status: "success", productId, hidden });
-  });
-
-  app.post("/api/admin/markup", requireAdmin, (req: Request, res: Response) => {
-    const nextMarkup = Number(req.body?.markupPercent);
-    if (!Number.isFinite(nextMarkup) || nextMarkup < 0 || nextMarkup > 500) {
-      res.status(400).json({ status: "error", message: "Markup percentage must be between 0 and 500." });
-      return;
-    }
-    markupPercent = Math.round(nextMarkup * 100) / 100;
-    res.json({ status: "success", markupPercent });
-  });
-
-  app.post("/api/admin/currency-rate", requireAdmin, (req: Request, res: Response) => {
-    const nextRate = Number(req.body?.inrPerUsdt);
-    if (!Number.isFinite(nextRate) || nextRate < 1 || nextRate > 1000) {
-      res.status(400).json({ status: "error", message: "INR per 1 USDT rate must be between 1 and 1000." });
-      return;
-    }
-    inrPerUsdt = Math.round(nextRate * 100) / 100;
-    res.json({ status: "success", inrPerUsdt });
-  });
-
-  app.post("/api/admin/store-toggle", requireAdmin, (req: Request, res: Response) => {
-    storefrontEnabled = Boolean(req.body?.enabled);
-    res.json({ status: "success", storefrontEnabled });
-  });
-
-  app.get("/favicon.ico", (_req: Request, res: Response) => {
-    res.status(204).end();
-  });
-
-  app.all("/api/*", (_req: Request, res: Response) => {
-    res.status(404).json({ status: "error", message: "API endpoint not found." });
+    recordAuditEvent("admin", "PRODUCT_VISIBILITY", `PID ${pid} → ${hidden ? "HIDDEN" : "VISIBLE"}`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, pid, hidden });
   });
 
   return app;

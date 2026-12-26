@@ -36,7 +36,7 @@ export function OrderLedgerView({ orders, onBrowseGenerator }: OrderLedgerViewPr
         <div className="min-w-0">
           <h2 className="text-lg font-semibold text-white">My Generated Keys</h2>
           <p className="text-sm text-slate-400 mt-0.5">
-            License keys issued to your account during this session
+            License keys issued to your account · Saved for 45 days
           </p>
         </div>
         <span className="text-xs font-mono tabular-nums text-slate-400 whitespace-nowrap shrink-0">
@@ -68,6 +68,7 @@ export function OrderLedgerView({ orders, onBrowseGenerator }: OrderLedgerViewPr
               <thead>
                 <tr className="border-b border-fuchsia-500/20 bg-[#140A26] text-xs font-semibold text-slate-300">
                   <th className="py-3 px-4">Order ID</th>
+                  <th className="py-3 px-4">Date</th>
                   <th className="py-3 px-4">Product</th>
                   <th className="py-3 px-4">Validity</th>
                   <th className="py-3 px-4 text-right">Qty</th>
@@ -85,6 +86,13 @@ export function OrderLedgerView({ orders, onBrowseGenerator }: OrderLedgerViewPr
                     <tr key={order.id} className="hover:bg-[#160B2A] transition-colors">
                       <td className="py-3 px-4 font-mono text-xs tabular-nums text-slate-300 whitespace-nowrap">
                         #{order.order_id}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-400 whitespace-nowrap">
+                        {new Date(order.created_at).toLocaleDateString(undefined, {
+                          day: "2-digit",
+                          month: "short",
+                          year: "numeric",
+                        })}
                       </td>
                       <td className="py-3 px-4">
                         <div className="font-medium text-white">{order.product_name}</div>

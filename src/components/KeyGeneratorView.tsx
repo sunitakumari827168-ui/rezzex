@@ -11,9 +11,9 @@ import {
   Package,
   Plus,
   Smartphone,
+  X,
   Zap,
 } from "lucide-react";
-import { ensureSupabaseClient } from "../lib/supabase";
 import type {
   AuthUser,
   BuyResponse,
@@ -51,6 +51,8 @@ export function KeyGeneratorView({
   const [androidId, setAndroidId] = useState<string>("");
 
   const [generating, setGenerating] = useState(false);
+  const [showConfirmModal, setShowConfirmModal] = useState(false);
+  const [highValueConfirmed, setHighValueConfirmed] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [latestOrder, setLatestOrder] = useState<DeliveredOrder | null>(null);
   const [copiedIndex, setCopiedIndex] = useState<number | "all" | null>(null);
@@ -111,13 +113,34 @@ export function KeyGeneratorView({
     }
   };
 
-  const handleGenerateKeys = async (e: React.FormEvent) => {
+  const isSelectedOutOfStock = Boolean(
+    activeDuration && !activeDuration.maintenance && activeDuration.stock <= 0,
+  );
+  const isQuantityAboveStock = Boolean(
+    activeDuration && activeDuration.stock > 0 && activeDuration.stock < 999 && quantity > activeDuration.stock,
+  );
+
+  const handleRequestConfirm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeProduct || !activeDuration) return;
 
     if (activeProduct.is_maintenance || activeDuration.maintenance) {
       setGenerateError(
         `${activeProduct.name} (${activeDuration.duration}) is temporarily paused for maintenance.`,
+      );
+      return;
+    }
+
+    if (activeDuration.stock <= 0) {
+      setGenerateError(
+        `${activeProduct.name} (${activeDuration.duration}) is currently out of stock and cannot be purchased right now.`,
+      );
+      return;
+    }
+
+    if (isQuantityAboveStock) {
+      setGenerateError(
+        `Only ${activeDuration.stock} ${activeDuration.stock === 1 ? "key is" : "keys are"} available for ${activeProduct.name} (${activeDuration.duration}).`,
       );
       return;
     }
@@ -129,6 +152,15 @@ export function KeyGeneratorView({
       return;
     }
 
+    setGenerateError(null);
+    setHighValueConfirmed(false);
+    setShowConfirmModal(true);
+  };
+
+  const executeGenerateKeys = async () => {
+    if (!activeProduct || !activeDuration) return;
+    setShowConfirmModal(false);
+    setHighValueConfirmed(false);
     setGenerating(true);
     setGenerateError(null);
 
@@ -140,10 +172,13 @@ export function KeyGeneratorView({
           Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({
+          pid: activeProduct.pid,
           product_id: activeProduct.pid,
+          durationKey: activeDuration.key,
           duration: activeDuration.duration,
           quantity,
           android_id: androidId.trim() || undefined,
+          confirmPurchase: true,
         }),
       });
 
@@ -153,19 +188,14 @@ export function KeyGeneratorView({
           onUnauthorized(errBody.message ?? "Your 5-minute login session has expired. Please sign in again.");
           return;
         }
-        const client = await ensureSupabaseClient();
-        if (client) {
-          const { error: sbErr } = await client.auth.getUser();
-          if (sbErr) {
-            onUnauthorized();
-            return;
-          }
-        }
-        setGenerateError(errBody?.message ?? "Backend could not verify this session.");
+        onUnauthorized(errBody?.message ?? "Your session expired. Please sign in again.");
         return;
       }
 
-      const data = (await res.json()) as BuyResponse & { order?: DeliveredOrder };
+      const data = (await res.json()) as BuyResponse & {
+        order?: DeliveredOrder;
+        balance?: number;
+      };
       if (data.status !== "success") {
         setGenerateError(data.message ?? "Could not generate license keys.");
         return;
@@ -193,9 +223,11 @@ export function KeyGeneratorView({
       const nextBalance =
         typeof data.customer_balance === "number"
           ? data.customer_balance
-          : typeof data.remaining_balance === "number"
-            ? data.remaining_balance
-            : undefined;
+          : typeof data.balance === "number"
+            ? data.balance
+            : typeof data.remaining_balance === "number"
+              ? data.remaining_balance
+              : undefined;
 
       setLatestOrder(order);
       onOrderCompleted(order, nextBalance);
@@ -246,7 +278,7 @@ export function KeyGeneratorView({
             </button>
           </div>
         ) : (
-          <form onSubmit={handleGenerateKeys} className="space-y-5">
+          <form onSubmit={handleRequestConfirm} className="space-y-5">
             {/* PRODUCT TYPE */}
             <div className="space-y-2">
               <label
@@ -266,7 +298,11 @@ export function KeyGeneratorView({
                   {products.map((product) => (
                     <option key={product.pid} value={product.pid} className="bg-[#120822] text-white">
                       {product.name} ({product.system})
-                      {product.is_maintenance ? " — Maintenance" : ""}
+                      {product.is_maintenance
+                        ? " — Maintenance"
+                        : product.status === "out_of_stock"
+                          ? " — Out of stock"
+                          : ""}
                     </option>
                   ))}
                 </select>
@@ -301,8 +337,14 @@ export function KeyGeneratorView({
                       disabled={tier.maintenance || tier.stock <= 0}
                       className="bg-[#120822] text-white"
                     >
-                      {tier.duration} — ${tier.price.toFixed(2)} USDT ({tier.stock} keys)
-                      {tier.maintenance ? " · Maintenance" : tier.stock <= 0 ? " · Out of stock" : ""}
+                      {tier.duration} — ${tier.price.toFixed(2)} USDT
+                      {tier.maintenance
+                        ? " · Maintenance"
+                        : tier.stock <= 0
+                          ? " · Out of stock"
+                          : tier.stock < 999
+                            ? ` (${tier.stock} keys)`
+                            : ""}
                     </option>
                   ))}
                 </select>
@@ -372,10 +414,20 @@ export function KeyGeneratorView({
             {/* Summary Row */}
             {activeProduct && activeDuration && (
               <div className="flex items-center justify-between text-xs text-slate-300 pt-1 border-t border-fuchsia-500/20">
-                <span className="tabular-nums">
-                  {activeProduct.is_maintenance
-                    ? "Panel paused for maintenance"
-                    : `${activeDuration.stock} keys available`}
+                <span
+                  className={`tabular-nums ${
+                    isSelectedOutOfStock || activeProduct.is_maintenance || activeDuration.maintenance
+                      ? "text-red-300 font-semibold"
+                      : ""
+                  }`}
+                >
+                  {activeProduct.is_maintenance || activeDuration.maintenance
+                    ? "Paused for maintenance"
+                    : activeDuration.stock <= 0
+                      ? "Out of stock"
+                      : activeDuration.stock >= 999
+                        ? "In stock"
+                        : `${activeDuration.stock} keys left`}
                 </span>
                 <span className="font-mono tabular-nums font-semibold text-white">
                   Total: ${totalCost.toFixed(2)} USDT
@@ -383,9 +435,29 @@ export function KeyGeneratorView({
               </div>
             )}
 
-            {activeProduct?.is_maintenance && (
+            {(activeProduct?.is_maintenance || activeDuration?.maintenance) && (
+              <div className="bg-amber-950/60 border border-amber-500/40 rounded-xl p-3 text-xs text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                <span>
+                  {activeProduct?.name} is temporarily paused for maintenance. Purchases are disabled.
+                </span>
+              </div>
+            )}
+
+            {isSelectedOutOfStock && (
+              <div className="bg-red-950/65 border border-red-500/50 rounded-xl p-3 text-xs text-red-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+                <span>
+                  <strong>Out of Stock:</strong> {activeProduct?.name} ({activeDuration?.duration})
+                  is currently out of stock. Please pick another duration or product before purchasing.
+                </span>
+              </div>
+            )}
+
+            {isQuantityAboveStock && activeDuration && (
               <div className="bg-amber-950/60 border border-amber-500/40 rounded-xl p-3 text-xs text-amber-200">
-                Purchases for {activeProduct.name} are temporarily paused while maintenance is active.
+                Only {activeDuration.stock} {activeDuration.stock === 1 ? "key is" : "keys are"} left
+                in stock for this plan. Reduce quantity to proceed.
               </div>
             )}
 
@@ -411,13 +483,20 @@ export function KeyGeneratorView({
                 !activeDuration ||
                 activeProduct.is_maintenance ||
                 activeDuration.maintenance ||
-                activeDuration.stock <= 0 ||
+                isSelectedOutOfStock ||
+                isQuantityAboveStock ||
                 insufficientBalance
               }
               className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-fuchsia-600 to-pink-500 hover:from-fuchsia-500 hover:to-pink-400 text-white font-semibold tracking-wide text-sm inline-flex items-center justify-center gap-2 transition-opacity whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Zap className="w-4 h-4 fill-current" />
-              <span>{generating ? "GENERATING KEYS..." : "GENERATE KEYS"}</span>
+              <span>
+                {generating
+                  ? "GENERATING KEYS..."
+                  : isSelectedOutOfStock
+                    ? "OUT OF STOCK"
+                    : "GENERATE KEYS"}
+              </span>
             </button>
           </form>
         )}
@@ -494,6 +573,90 @@ export function KeyGeneratorView({
           </div>
         )}
       </aside>
+
+      {showConfirmModal && activeProduct && activeDuration && (() => {
+        const isHighValue = totalCost >= 5 || quantity >= 3;
+        return (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-sm bg-[#0E071B] border border-fuchsia-500/50 rounded-2xl p-6 space-y-5 relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setHighValueConfirmed(false);
+                  setShowConfirmModal(false);
+                }}
+                aria-label="Cancel purchase"
+                className="absolute right-3 top-3 p-1 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+              <div className="text-center space-y-1">
+                <h3 className="font-display text-lg font-bold text-white">Confirm Purchase</h3>
+                <p className="text-xs text-slate-400">
+                  Real balance will be deducted from your API account after confirming.
+                </p>
+              </div>
+              <div className="bg-[#170B2B] border border-fuchsia-500/25 rounded-xl p-4 space-y-2 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Product</span>
+                  <span className="font-semibold text-white text-right">{activeProduct.name}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Validity</span>
+                  <span className="text-white">{activeDuration.duration}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Quantity</span>
+                  <span className="font-mono text-white">
+                    {quantity} {quantity === 1 ? "key" : "keys"}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2 border-t border-fuchsia-500/20 pt-2">
+                  <span className="text-slate-300 font-semibold">Total</span>
+                  <span className="font-mono font-bold text-emerald-400">
+                    ${totalCost.toFixed(2)} USDT
+                  </span>
+                </div>
+              </div>
+              {isHighValue && (
+                <label className="flex items-start gap-2.5 bg-red-950/55 border border-red-500/45 rounded-xl p-3 text-xs text-red-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={highValueConfirmed}
+                    onChange={(e) => setHighValueConfirmed(e.target.checked)}
+                    className="mt-0.5 accent-red-500 shrink-0"
+                  />
+                  <span>
+                    High-value order: I confirm spending{" "}
+                    <strong>${totalCost.toFixed(2)} USDT</strong> for{" "}
+                    <strong>{quantity}</strong> {quantity === 1 ? "key" : "keys"}.
+                  </span>
+                </label>
+              )}
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHighValueConfirmed(false);
+                    setShowConfirmModal(false);
+                  }}
+                  className="py-2.5 text-xs font-semibold text-slate-200 bg-[#1B1033] hover:bg-[#27174A] rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isHighValue && !highValueConfirmed}
+                  onClick={() => void executeGenerateKeys()}
+                  className="py-2.5 text-xs font-semibold text-white bg-gradient-to-r from-fuchsia-600 to-pink-500 hover:from-fuchsia-500 hover:to-pink-400 rounded-xl cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  Confirm Purchase
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

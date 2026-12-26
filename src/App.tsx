@@ -7,7 +7,6 @@ import { OrderLedgerView } from "./components/OrderLedgerView";
 import { SecurityValidationScreen } from "./components/SecurityValidationScreen";
 import {
   ensureSupabaseClient,
-  fetchSupabaseWalletBalance,
   getJwtIssuedAtMs,
   mapSupabaseSessionToUser,
   supabase,
@@ -21,8 +20,55 @@ import type {
 
 type ActiveTab = "generator" | "orders" | "admin";
 
+// Supabase login is active and required before accessing the dashboard.
+const LOGIN_BYPASS_ENABLED = false;
+
 const LOGIN_SESSION_TTL_MS = 5 * 60 * 1000;
+const ORDER_RETENTION_MS = 45 * 24 * 60 * 60 * 1000;
 const SESSION_EXPIRED_NOTICE = "Your 5-minute login session has expired. Please sign in again.";
+
+function getOrdersStorageKey(username: string): string {
+  return `rezzex_orders_v1_${username.trim().toLowerCase()}`;
+}
+
+function pruneAndMergeOrders(list: DeliveredOrder[]): DeliveredOrder[] {
+  const cutoff = Date.now() - ORDER_RETENTION_MS;
+  const map = new Map<string, DeliveredOrder>();
+  for (const order of list) {
+    const ts = Date.parse(order.created_at);
+    if (!Number.isFinite(ts) || ts < cutoff) continue;
+    const id = order.order_id || order.id;
+    if (!map.has(id)) map.set(id, order);
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+  );
+}
+
+function readCachedOrders(username: string): DeliveredOrder[] {
+  if (!username) return [];
+  try {
+    const raw = window.localStorage.getItem(getOrdersStorageKey(username));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const pruned = pruneAndMergeOrders(parsed as DeliveredOrder[]);
+    window.localStorage.setItem(getOrdersStorageKey(username), JSON.stringify(pruned));
+    return pruned;
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedOrders(username: string, orders: DeliveredOrder[]): void {
+  if (!username) return;
+  try {
+    const pruned = pruneAndMergeOrders(orders);
+    window.localStorage.setItem(getOrdersStorageKey(username), JSON.stringify(pruned));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 async function parseJsonSafe<T>(res: Response): Promise<T | null> {
   const raw = await res.text();
@@ -36,10 +82,12 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
-  const [user, setUser] = useState<AuthUser | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(
+    LOGIN_BYPASS_ENABLED ? { username: "admin", role: "admin", balance: 0 } : null,
+  );
   const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
-  const [checkingSession, setCheckingSession] = useState<boolean>(true);
+  const [checkingSession, setCheckingSession] = useState<boolean>(!LOGIN_BYPASS_ENABLED);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("generator");
   const [products, setProducts] = useState<CatalogProduct[]>([]);
@@ -48,7 +96,7 @@ export default function App() {
   const [loadingSync, setLoadingSync] = useState<boolean>(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  const authToken = session?.access_token ?? null;
+  const authToken = LOGIN_BYPASS_ENABLED ? "bypass" : (session?.access_token ?? null);
 
   const clearSession = useCallback(() => {
     setSession(null);
@@ -62,188 +110,76 @@ export default function App() {
 
   const expireSession = useCallback(
     async (notice?: string) => {
-      const tokenSnapshot = session?.access_token ?? null;
-      if (tokenSnapshot) {
+      if (LOGIN_BYPASS_ENABLED) return;
+      if (authToken) {
         fetch("/api/auth/logout", {
           method: "POST",
-          headers: { Authorization: `Bearer ${tokenSnapshot}` },
+          headers: { Authorization: `Bearer ${authToken}` },
         }).catch(() => null);
       }
       const client = supabase ?? (await ensureSupabaseClient());
       if (client) {
-        try {
-          await client.auth.signOut();
-        } catch {
-          // Ignore network errors on sign out
-        }
+        await client.auth.signOut().catch(() => null);
       }
       setSessionNotice(notice ?? SESSION_EXPIRED_NOTICE);
       clearSession();
     },
-    [clearSession, session?.access_token],
-  );
-
-  const resolveClientSessionExpiry = useCallback(
-    (nextSession: Session, explicitExpiresAt?: number | null): number => {
-      if (typeof explicitExpiresAt === "number" && Number.isFinite(explicitExpiresAt)) {
-        return explicitExpiresAt;
-      }
-      const metaExp = nextSession.user.app_metadata?.login_session_expires_at;
-      if (typeof metaExp === "number" && Number.isFinite(metaExp)) {
-        return metaExp;
-      }
-      const iatMs = getJwtIssuedAtMs(nextSession.access_token);
-      return (iatMs ?? Date.now()) + LOGIN_SESSION_TTL_MS;
-    },
-    [],
+    [authToken, clearSession],
   );
 
   const applyAuthenticatedSession = useCallback(
     (nextSession: Session, explicitExpiresAt?: number | null) => {
-      const expiresAt = resolveClientSessionExpiry(nextSession, explicitExpiresAt);
+      const iatMs = getJwtIssuedAtMs(nextSession.access_token);
+      const expiresAt = explicitExpiresAt ?? (iatMs ?? Date.now()) + LOGIN_SESSION_TTL_MS;
       if (Date.now() >= expiresAt) {
-        expireSession(SESSION_EXPIRED_NOTICE);
+        void expireSession(SESSION_EXPIRED_NOTICE);
         return;
       }
-      const mappedUser = mapSupabaseSessionToUser(nextSession);
+      const mapped = mapSupabaseSessionToUser(nextSession);
       setSessionNotice(null);
       setSessionExpiresAt(expiresAt);
       setSession(nextSession);
-      setUser(mappedUser);
-      setActiveTab((prev) => {
-        if (prev === "admin" && mappedUser.role !== "admin") return "generator";
-        return mappedUser.role === "admin" && prev === "generator" ? "admin" : prev;
-      });
-      if (supabase && nextSession.user.email) {
-        fetchSupabaseWalletBalance(supabase, nextSession.user.email).then((sbBal) => {
-          if (typeof sbBal === "number") {
-            setUser((prev) =>
-              prev && prev.role === "customer" ? { ...prev, balance: sbBal } : prev,
-            );
-          }
-        });
-      }
+      setUser(mapped);
+      setOrders(readCachedOrders(mapped.username));
+      setActiveTab(mapped.role === "admin" ? "admin" : "generator");
     },
-    [expireSession, resolveClientSessionExpiry],
+    [expireSession],
   );
 
-  // Hydrate and subscribe to active Supabase session (verifying 5-minute window on boot)
+  // Hydrate Supabase session only when login is enabled
   useEffect(() => {
+    if (LOGIN_BYPASS_ENABLED) {
+      setCheckingSession(false);
+      return;
+    }
     let mounted = true;
-    let unsubscribe: (() => void) | undefined;
-
     (async () => {
       try {
         const client = await ensureSupabaseClient();
         if (!mounted || !client) return;
-
         const { data } = await client.auth.getSession();
-        if (!mounted) return;
-        if (data.session) {
-          let bootExpiresAt = resolveClientSessionExpiry(data.session);
-          let bootValid = Date.now() < bootExpiresAt;
-
-          if (bootValid) {
-            try {
-              const meRes = await fetch("/api/store/me", {
-                headers: { Authorization: `Bearer ${data.session.access_token}` },
-              });
-              if (meRes.status === 401) {
-                bootValid = false;
-              } else if (meRes.ok) {
-                const meJson = await parseJsonSafe<{ sessionExpiresAt?: number | null }>(meRes);
-                if (typeof meJson?.sessionExpiresAt === "number") {
-                  bootExpiresAt = meJson.sessionExpiresAt;
-                  bootValid = Date.now() < bootExpiresAt;
-                }
-              }
-            } catch {
-              // Keep local expiry check if network is briefly unavailable
-            }
-          }
-
-          if (!mounted) return;
-          if (!bootValid) {
-            await client.auth.signOut().catch(() => null);
-            setSessionNotice(SESSION_EXPIRED_NOTICE);
-            clearSession();
-          } else {
-            applyAuthenticatedSession(data.session, bootExpiresAt);
-          }
+        if (mounted && data.session) {
+          applyAuthenticatedSession(data.session);
         }
-
-        const { data: authListener } = client.auth.onAuthStateChange((event, nextSession) => {
-          if (!mounted) return;
-          if (event === "SIGNED_OUT" || !nextSession) {
-            clearSession();
-            return;
-          }
-          if (event === "TOKEN_REFRESHED") {
-            // Preserve existing 5-minute window; do not extend expiry on token refresh
-            setSession(nextSession);
-            return;
-          }
-          const mapped = mapSupabaseSessionToUser(nextSession);
-          setSession(nextSession);
-          setUser(mapped);
-          fetchSupabaseWalletBalance(client, nextSession.user.email).then((sbBal) => {
-            if (mounted && typeof sbBal === "number") {
-              setUser((prev) =>
-                prev && prev.role === "customer" ? { ...prev, balance: sbBal } : prev,
-              );
-            }
-          });
-          if (event === "SIGNED_IN") {
-            setActiveTab(mapped.role === "admin" ? "admin" : "generator");
-          }
-        });
-        unsubscribe = () => authListener.subscription.unsubscribe();
-      } catch {
-        // Leave user unauthenticated on boot failure
       } finally {
         if (mounted) setCheckingSession(false);
       }
     })();
-
     return () => {
       mounted = false;
-      unsubscribe?.();
     };
-  }, [applyAuthenticatedSession, clearSession, resolveClientSessionExpiry]);
+  }, [applyAuthenticatedSession]);
 
-  // Enforce 5-minute login session auto-logout while active or returning from sleep/tab switch
+  // 5-minute auto-logout only when login is enabled
   useEffect(() => {
-    if (!authToken || !sessionExpiresAt) return;
-
+    if (LOGIN_BYPASS_ENABLED || !authToken || !sessionExpiresAt) return;
     const checkExpiry = () => {
       if (Date.now() >= sessionExpiresAt) {
-        expireSession(SESSION_EXPIRED_NOTICE);
+        void expireSession(SESSION_EXPIRED_NOTICE);
       }
     };
-
-    const remainingMs = sessionExpiresAt - Date.now();
-    if (remainingMs <= 0) {
-      checkExpiry();
-      return;
-    }
-
-    const timeoutId = setTimeout(checkExpiry, remainingMs + 50);
     const intervalId = setInterval(checkExpiry, 1000);
-    const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === "visible") {
-        checkExpiry();
-      }
-    };
-
-    window.addEventListener("focus", handleVisibilityOrFocus);
-    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
-
-    return () => {
-      clearTimeout(timeoutId);
-      clearInterval(intervalId);
-      window.removeEventListener("focus", handleVisibilityOrFocus);
-      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
-    };
+    return () => clearInterval(intervalId);
   }, [authToken, sessionExpiresAt, expireSession]);
 
   const syncStoreData = useCallback(
@@ -251,13 +187,11 @@ export default function App() {
       if (!authToken) return;
       setLoadingSync(true);
       setCatalogError(null);
-
       try {
         const headers = {
           Authorization: `Bearer ${authToken}`,
           "Content-Type": "application/json",
         };
-
         const [meRes, catRes, ordRes] = await Promise.all([
           fetch("/api/store/me", { headers: { Authorization: `Bearer ${authToken}` } }),
           fetch("/api/store/catalog", {
@@ -268,64 +202,22 @@ export default function App() {
           fetch("/api/store/orders", { headers: { Authorization: `Bearer ${authToken}` } }),
         ]);
 
-        if (meRes.status === 401 || catRes.status === 401 || ordRes.status === 401) {
-          const failedRes = meRes.status === 401 ? meRes : catRes.status === 401 ? catRes : ordRes;
-          const errJson = await parseJsonSafe<{ code?: string; message?: string }>(failedRes);
-          if (errJson?.code === "SESSION_EXPIRED") {
-            await expireSession(errJson.message ?? SESSION_EXPIRED_NOTICE);
-            return;
-          }
-          const sbClient = supabase ?? (await ensureSupabaseClient());
-          if (sbClient) {
-            const { error: sbErr } = await sbClient.auth.getUser();
-            if (sbErr) {
-              await sbClient.auth.signOut();
-              clearSession();
-              return;
-            }
-          }
-          setCatalogError("Storefront backend could not verify this session.");
+        if (!LOGIN_BYPASS_ENABLED && (meRes.status === 401 || catRes.status === 401)) {
+          await expireSession(SESSION_EXPIRED_NOTICE);
           return;
         }
 
-        const meData = await parseJsonSafe<{
-          status: string;
-          sessionExpiresAt?: number | null;
-          user?: AuthUser;
-        }>(meRes);
-        if (typeof meData?.sessionExpiresAt === "number") {
-          setSessionExpiresAt(meData.sessionExpiresAt);
-          if (Date.now() >= meData.sessionExpiresAt) {
-            await expireSession(SESSION_EXPIRED_NOTICE);
-            return;
-          }
-        }
-        let nextUser: AuthUser | null =
-          meData?.status === "success" && meData.user ? meData.user : null;
-
-        if (session?.user?.email && (nextUser?.role ?? user?.role) !== "admin") {
-          const sbClient = supabase ?? (await ensureSupabaseClient());
-          if (sbClient) {
-            const sbBal = await fetchSupabaseWalletBalance(sbClient, session.user.email);
-            if (typeof sbBal === "number") {
-              nextUser = nextUser
-                ? { ...nextUser, balance: sbBal }
-                : user
-                  ? { ...user, balance: sbBal }
-                  : null;
-            }
-          }
-        }
-
-        if (nextUser) {
-          setUser(nextUser);
+        const meData = await parseJsonSafe<{ status: string; user?: AuthUser }>(meRes);
+        const resolvedUsername =
+          meData?.status === "success" && meData.user ? meData.user.username : user?.username ?? "";
+        if (meData?.status === "success" && meData.user) {
+          setUser(meData.user);
         }
 
         const catData = await parseJsonSafe<CatalogResponse>(catRes);
         if (catData && typeof catData.storefrontEnabled === "boolean") {
           setStorefrontEnabled(catData.storefrontEnabled);
         }
-
         if (catData?.status === "success" && Array.isArray(catData.products)) {
           setProducts(catData.products);
         } else {
@@ -336,8 +228,13 @@ export default function App() {
         }
 
         const ordData = await parseJsonSafe<{ status: string; orders?: DeliveredOrder[] }>(ordRes);
-        if (ordData?.status === "success" && Array.isArray(ordData.orders)) {
-          setOrders(ordData.orders);
+        const serverOrders =
+          ordData?.status === "success" && Array.isArray(ordData.orders) ? ordData.orders : [];
+        const cachedOrders = resolvedUsername ? readCachedOrders(resolvedUsername) : [];
+        const mergedOrders = pruneAndMergeOrders([...serverOrders, ...cachedOrders]);
+        setOrders(mergedOrders);
+        if (resolvedUsername) {
+          writeCachedOrders(resolvedUsername, mergedOrders);
         }
       } catch {
         setCatalogError("Unable to reach storefront catalog service.");
@@ -345,16 +242,17 @@ export default function App() {
         setLoadingSync(false);
       }
     },
-    [authToken, clearSession, expireSession],
+    [authToken, expireSession, user?.username],
   );
 
   useEffect(() => {
     if (authToken) {
-      syncStoreData(false);
+      void syncStoreData(false);
     }
   }, [authToken, syncStoreData]);
 
   const handleSignOut = async () => {
+    if (LOGIN_BYPASS_ENABLED) return;
     if (authToken) {
       fetch("/api/auth/logout", {
         method: "POST",
@@ -363,11 +261,7 @@ export default function App() {
     }
     const client = supabase ?? (await ensureSupabaseClient());
     if (client) {
-      try {
-        await client.auth.signOut();
-      } catch {
-        // Ignore network errors on sign out
-      }
+      await client.auth.signOut().catch(() => null);
     }
     setSessionNotice(null);
     clearSession();
@@ -375,13 +269,13 @@ export default function App() {
 
   if (checkingSession) {
     return (
-      <div className="min-h-screen bg-black text-white flex items-center justify-center px-4">
-        <div className="w-10 h-10 rounded-full border-[3px] border-[#00FF38]/20 border-t-[#00FF38] animate-spin" />
+      <div className="min-h-screen bg-[#06030C] text-white flex items-center justify-center px-4">
+        <div className="w-10 h-10 rounded-full border-[3px] border-fuchsia-500/20 border-t-fuchsia-400 animate-spin" />
       </div>
     );
   }
 
-  if (!authToken || !user) {
+  if (!LOGIN_BYPASS_ENABLED && (!authToken || !user)) {
     return (
       <SecurityValidationScreen
         sessionNotice={sessionNotice}
@@ -392,15 +286,21 @@ export default function App() {
     );
   }
 
+  const activeUser: AuthUser = user ?? { username: "admin", role: "admin", balance: 0 };
+
   const handleOrderCompleted = (order: DeliveredOrder, updatedBalance?: number) => {
-    setOrders((prev) => [order, ...prev.filter((item) => item.id !== order.id)]);
+    setOrders((prev) => {
+      const next = pruneAndMergeOrders([order, ...prev]);
+      writeCachedOrders(activeUser.username, next);
+      return next;
+    });
     if (typeof updatedBalance === "number") {
       setUser((prev) => (prev ? { ...prev, balance: updatedBalance } : prev));
     }
   };
 
   const navItems: Array<{ id: ActiveTab; label: string }> =
-    user.role === "admin"
+    activeUser.role === "admin"
       ? [
           { id: "generator", label: "Key Generator" },
           { id: "orders", label: "My Keys" },
@@ -413,7 +313,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen w-full flex flex-col bg-[#06030C] text-white overflow-x-hidden">
-      {/* Three-Zone Top Bar in Purple Obsidian-Fuchsia */}
       <header className="bg-[#0B0516] border-b border-fuchsia-500/30 sticky top-0 z-30 w-full">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-6">
           <a
@@ -454,16 +353,16 @@ export default function App() {
 
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <div
-              title={`Signed in as ${user.username}`}
+              title={`Active balance`}
               className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-full bg-[#09150A] border border-[#00FF38]/55 text-[11px] sm:text-xs font-mono tabular-nums font-semibold text-[#00FF38] whitespace-nowrap shrink-0"
             >
               <Wallet className="w-3.5 h-3.5 shrink-0" />
-              <span>${user.balance.toFixed(2)} USDT</span>
+              <span>${activeUser.balance.toFixed(2)} USDT</span>
             </div>
 
             <button
               type="button"
-              onClick={() => syncStoreData(true)}
+              onClick={() => void syncStoreData(true)}
               disabled={loadingSync}
               aria-label="Sync Catalog"
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white bg-[#170B2B] border border-fuchsia-500/35 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
@@ -472,15 +371,17 @@ export default function App() {
               <span className="hidden sm:inline">Sync</span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleSignOut}
-              aria-label="Sign Out"
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-200 bg-[#170B2B] border border-fuchsia-500/25 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Sign Out</span>
-            </button>
+            {!LOGIN_BYPASS_ENABLED && (
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                aria-label="Sign Out"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-200 bg-[#170B2B] border border-fuchsia-500/25 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Sign Out</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -506,7 +407,7 @@ export default function App() {
             })}
           </div>
           <span className="text-[11px] font-mono text-slate-400 truncate max-w-[100px] shrink-0">
-            {user.username}
+            {activeUser.username}
           </span>
         </nav>
       </header>
@@ -518,11 +419,11 @@ export default function App() {
             catalogError={catalogError}
             storefrontEnabled={storefrontEnabled}
             products={products}
-            authToken={authToken}
-            user={user}
-            onRefreshCatalog={() => syncStoreData(true)}
+            authToken={authToken ?? ""}
+            user={activeUser}
+            onRefreshCatalog={() => void syncStoreData(true)}
             onOrderCompleted={handleOrderCompleted}
-            onUnauthorized={(reason) => (reason ? expireSession(reason) : handleSignOut())}
+            onUnauthorized={(reason) => (reason ? void expireSession(reason) : void handleSignOut())}
           />
         )}
 
@@ -533,16 +434,16 @@ export default function App() {
           />
         )}
 
-        {activeTab === "admin" && user.role === "admin" && (
+        {activeTab === "admin" && activeUser.role === "admin" && (
           <AdminPanelView
-            authToken={authToken}
-            onUnauthorized={(reason) => (reason ? expireSession(reason) : handleSignOut())}
-            onCatalogChanged={() => syncStoreData(true)}
+            authToken={authToken ?? ""}
+            onUnauthorized={(reason) => (reason ? void expireSession(reason) : void handleSignOut())}
+            onCatalogChanged={() => void syncStoreData(true)}
             onBalanceChanged={(nextBalance) => {
               if (typeof nextBalance === "number") {
                 setUser((prev) => (prev ? { ...prev, balance: nextBalance } : prev));
               } else {
-                syncStoreData(false);
+                void syncStoreData(false);
               }
             }}
           />

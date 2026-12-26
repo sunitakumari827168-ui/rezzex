@@ -2,6 +2,7 @@ export interface ProductDuration {
   key?: string;
   duration: string;
   price: number;
+  usd_price?: number;
   inr_price?: number;
   stock: number;
   maintenance: boolean;
