@@ -80,6 +80,7 @@ interface AdminOverviewResponse {
   allocatedCustomerUsdt?: number;
   rateMultiplier: number;
   markupPercent: number;
+  userMarkupOverrides?: Record<string, number>;
   inrPerUsdt: number;
   storefrontEnabled: boolean;
   productsCount: number;
@@ -141,6 +142,8 @@ export function AdminPanelView({
   const [confirmBanUserId, setConfirmBanUserId] = useState<string | null>(null);
   const [confirmRejectId, setConfirmRejectId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [userRateInputs, setUserRateInputs] = useState<Record<string, string>>({});
+  const [busyRateEmail, setBusyRateEmail] = useState<string | null>(null);
   const [walletFeedback, setWalletFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   const [maxQtyInput, setMaxQtyInput] = useState("5");
@@ -221,6 +224,15 @@ export function AdminPanelView({
         setRateInput(String(ovData.inrPerUsdt ?? 100));
         setMaxQtyInput(String(ovData.maxKeysPerOrder ?? 5));
         setMaxSpendInput(String(ovData.maxOrderUsdt ?? 10));
+        if (ovData.userMarkupOverrides && typeof ovData.userMarkupOverrides === "object") {
+          setUserRateInputs((prev) => {
+            const next = { ...prev };
+            for (const [em, val] of Object.entries(ovData.userMarkupOverrides ?? {})) {
+              if (next[em] === undefined) next[em] = String(val);
+            }
+            return next;
+          });
+        }
         if (typeof ovData.supabaseAdminEnabled === "boolean") {
           setSbAdminEnabled(ovData.supabaseAdminEnabled);
         }
@@ -463,6 +475,71 @@ export function AdminPanelView({
       setWalletFeedback({ kind: "error", text: msg });
     } finally {
       setBusyUserId(null);
+    }
+  };
+
+  const handleSaveUserRate = async (
+    item: { email: string; username: string },
+    markupValue: number | null,
+  ) => {
+    const key = item.email.toLowerCase();
+    setBusyRateEmail(key);
+    setWalletFeedback(null);
+    setActionNotice(null);
+    try {
+      const res = await fetch("/api/admin/user-rate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          email: key,
+          username: item.username,
+          markupPercent: markupValue,
+        }),
+      });
+      if (res.status === 401) {
+        const err = await parseJsonSafe<{ message?: string }>(res);
+        onUnauthorized(err?.message);
+        return;
+      }
+      const data = await parseJsonSafe<{
+        status: string;
+        persisted?: boolean;
+        message?: string;
+        userMarkupOverrides?: Record<string, number>;
+      }>(res);
+      if (!res.ok || data?.status !== "success") {
+        setWalletFeedback({
+          kind: "error",
+          text: data?.message ?? `Could not update custom rate (HTTP ${res.status}).`,
+        });
+        return;
+      }
+
+      const updatedMap = data.userMarkupOverrides ?? {};
+      setOverview((prev) => (prev ? { ...prev, userMarkupOverrides: updatedMap } : prev));
+      setUserRateInputs((prev) => ({
+        ...prev,
+        [key]: markupValue === null ? "" : String(markupValue),
+      }));
+
+      const defaultPct = overview?.markupPercent ?? 20;
+      const baseMsg =
+        markupValue === null
+          ? `Reset "${item.username}" rate to default (${defaultPct}%).`
+          : `Set "${item.username}" custom rate to ${markupValue}% markup (0% = cost price).`;
+      const warn =
+        data.persisted === false
+          ? " (Warning: saved in memory only — check Supabase service role key & app_settings table.)"
+          : "";
+      setWalletFeedback({ kind: data.persisted === false ? "error" : "ok", text: baseMsg + warn });
+      setActionNotice(baseMsg + warn);
+    } catch {
+      setWalletFeedback({ kind: "error", text: "Network error while saving custom user rate." });
+    } finally {
+      setBusyRateEmail(null);
     }
   };
 
@@ -1152,104 +1229,165 @@ export function AdminPanelView({
           ) : (
             <div className="space-y-2.5">
               {mergedCustomers.map((c) => {
+                const emailKey = c.email.toLowerCase();
                 const customVal = Number(creditAmounts[c.email] ?? "");
+                const overridePct = overview?.userMarkupOverrides?.[emailKey];
+                const hasOverride = typeof overridePct === "number";
+                const defaultPct = overview?.markupPercent ?? 20;
+                const rateDraft = userRateInputs[emailKey] ?? (hasOverride ? String(overridePct) : "");
+                const parsedRate = rateDraft.trim() === "" ? NaN : Number(rateDraft);
+                const rateBusy = busyRateEmail === emailKey;
                 return (
                   <div
                     key={c.email}
-                    className="bg-[#140A26] border border-fuchsia-500/20 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    className="bg-[#140A26] border border-fuchsia-500/20 rounded-xl p-3 space-y-2.5"
                   >
-                    <div className="text-xs min-w-0">
-                      <div className="font-semibold text-white">{c.username}</div>
-                      <div className="text-slate-400 truncate">{c.email}</div>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="text-xs min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-white">{c.username}</span>
+                          <span
+                            className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                              hasOverride
+                                ? "bg-fuchsia-500/15 border-fuchsia-400/40 text-fuchsia-200"
+                                : "bg-[#0E071B] border-fuchsia-500/20 text-slate-400"
+                            }`}
+                          >
+                            {hasOverride ? `Rate: +${overridePct}%` : `Default: +${defaultPct}%`}
+                          </span>
+                        </div>
+                        <div className="text-slate-400 truncate">{c.email}</div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span className="font-mono font-bold text-emerald-400 text-xs mr-1">
+                          ${c.balance.toFixed(2)}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busyUserId === c.email}
+                          onClick={() => void handleAdjustWallet(c, 5)}
+                          className="px-2 py-1 text-[11px] bg-[#1B1033] hover:bg-[#2A194F] text-white rounded-lg cursor-pointer disabled:opacity-40"
+                        >
+                          +5
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyUserId === c.email}
+                          onClick={() => void handleAdjustWallet(c, 25)}
+                          className="px-2 py-1 text-[11px] bg-[#1B1033] hover:bg-[#2A194F] text-white rounded-lg cursor-pointer disabled:opacity-40"
+                        >
+                          +25
+                        </button>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={creditAmounts[c.email] ?? ""}
+                          onChange={(e) =>
+                            setCreditAmounts((prev) => ({ ...prev, [c.email]: e.target.value }))
+                          }
+                          placeholder="USDT"
+                          className="w-16 px-2 py-1 text-[11px] font-mono bg-[#0E071B] border border-fuchsia-500/30 rounded-lg text-white"
+                        />
+                        <button
+                          type="button"
+                          title="Add USDT"
+                          disabled={busyUserId === c.email || !Number.isFinite(customVal) || customVal <= 0}
+                          onClick={() => void handleAdjustWallet(c, customVal)}
+                          className="p-1 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg cursor-pointer disabled:opacity-40"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title="Deduct USDT"
+                          disabled={busyUserId === c.email || !Number.isFinite(customVal) || customVal <= 0}
+                          onClick={() => void handleAdjustWallet(c, -customVal)}
+                          className="p-1 bg-amber-700 hover:bg-amber-600 text-white rounded-lg cursor-pointer disabled:opacity-40"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        {c.raw && (
+                          <>
+                            {confirmBanUserId === c.raw.id ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleBan(c.raw!)}
+                                className="px-2 py-0.5 text-[10px] bg-amber-600 text-white rounded cursor-pointer"
+                              >
+                                {c.banned ? "Unban" : "Ban"}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmBanUserId(c.raw!.id)}
+                                className="p-1 text-amber-300 hover:text-amber-200 cursor-pointer"
+                                title={c.banned ? "Restore" : "Suspend"}
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            {confirmDeleteUserId === c.raw.id ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteUser(c.raw!)}
+                                className="px-2 py-0.5 text-[10px] bg-red-600 text-white rounded cursor-pointer"
+                              >
+                                Confirm
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteUserId(c.raw!.id)}
+                                className="p-1 text-red-400 hover:text-red-300 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      <span className="font-mono font-bold text-emerald-400 text-xs mr-1">
-                        ${c.balance.toFixed(2)}
+
+                    <div className="pt-2 border-t border-fuchsia-500/15 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="text-slate-400">
+                        Custom Rate Markup <span className="text-slate-500">(0% = cost price)</span>
                       </span>
-                      <button
-                        type="button"
-                        disabled={busyUserId === c.email}
-                        onClick={() => void handleAdjustWallet(c, 5)}
-                        className="px-2 py-1 text-[11px] bg-[#1B1033] hover:bg-[#2A194F] text-white rounded-lg cursor-pointer disabled:opacity-40"
-                      >
-                        +5
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyUserId === c.email}
-                        onClick={() => void handleAdjustWallet(c, 25)}
-                        className="px-2 py-1 text-[11px] bg-[#1B1033] hover:bg-[#2A194F] text-white rounded-lg cursor-pointer disabled:opacity-40"
-                      >
-                        +25
-                      </button>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        value={creditAmounts[c.email] ?? ""}
-                        onChange={(e) =>
-                          setCreditAmounts((prev) => ({ ...prev, [c.email]: e.target.value }))
-                        }
-                        placeholder="USDT"
-                        className="w-16 px-2 py-1 text-[11px] font-mono bg-[#0E071B] border border-fuchsia-500/30 rounded-lg text-white"
-                      />
-                      <button
-                        type="button"
-                        title="Add USDT"
-                        disabled={busyUserId === c.email || !Number.isFinite(customVal) || customVal <= 0}
-                        onClick={() => void handleAdjustWallet(c, customVal)}
-                        className="p-1 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg cursor-pointer disabled:opacity-40"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        title="Deduct USDT"
-                        disabled={busyUserId === c.email || !Number.isFinite(customVal) || customVal <= 0}
-                        onClick={() => void handleAdjustWallet(c, -customVal)}
-                        className="p-1 bg-amber-700 hover:bg-amber-600 text-white rounded-lg cursor-pointer disabled:opacity-40"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      {c.raw && (
-                        <>
-                          {confirmBanUserId === c.raw.id ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleBan(c.raw!)}
-                              className="px-2 py-0.5 text-[10px] bg-amber-600 text-white rounded cursor-pointer"
-                            >
-                              {c.banned ? "Unban" : "Ban"}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmBanUserId(c.raw!.id)}
-                              className="p-1 text-amber-300 hover:text-amber-200 cursor-pointer"
-                              title={c.banned ? "Restore" : "Suspend"}
-                            >
-                              <Ban className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                          {confirmDeleteUserId === c.raw.id ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteUser(c.raw!)}
-                              className="px-2 py-0.5 text-[10px] bg-red-600 text-white rounded cursor-pointer"
-                            >
-                              Confirm
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteUserId(c.raw!.id)}
-                              className="p-1 text-red-400 hover:text-red-300 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="number"
+                          min="0"
+                          max="500"
+                          step="1"
+                          value={rateDraft}
+                          onChange={(e) =>
+                            setUserRateInputs((prev) => ({ ...prev, [emailKey]: e.target.value }))
+                          }
+                          placeholder={`${defaultPct}%`}
+                          className="w-16 px-2 py-1 text-[11px] font-mono bg-[#0E071B] border border-fuchsia-500/30 rounded-lg text-white"
+                        />
+                        <span className="text-slate-400 font-mono">%</span>
+                        <button
+                          type="button"
+                          disabled={
+                            rateBusy || !Number.isFinite(parsedRate) || parsedRate < 0 || parsedRate > 500
+                          }
+                          onClick={() => void handleSaveUserRate(c, parsedRate)}
+                          className="px-2.5 py-1 text-[11px] font-semibold bg-fuchsia-600 hover:bg-fuchsia-500 text-white rounded-lg cursor-pointer disabled:opacity-40"
+                        >
+                          {rateBusy ? "Saving..." : "Set Rate"}
+                        </button>
+                        {hasOverride && (
+                          <button
+                            type="button"
+                            disabled={rateBusy}
+                            onClick={() => void handleSaveUserRate(c, null)}
+                            className="px-2 py-1 text-[11px] bg-[#1B1033] hover:bg-[#2A194F] text-slate-200 rounded-lg cursor-pointer disabled:opacity-40"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );

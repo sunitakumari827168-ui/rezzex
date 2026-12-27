@@ -144,6 +144,39 @@ create policy "app_settings_admin_policy" on public.app_settings
   with check (
     lower(coalesce(auth.jwt() ->> 'email', '')) in ('atulay@rezzex.top', 'sunitakumari827168@gmail.com')
     or (auth.jwt() -> 'app_metadata' ->> 'role') = 'admin'
+  );
+
+create table if not exists public.wallet_topups (
+  order_id text primary key,
+  user_email text not null,
+  username text not null default '',
+  amount_inr numeric(12, 2) not null check (amount_inr > 0),
+  payable_amount numeric(12, 2) not null default 0,
+  credit_usd numeric(12, 2) not null check (credit_usd > 0),
+  status text not null default 'pending' check (status in ('pending', 'credited', 'failed')),
+  utr text,
+  upi_id text,
+  qr_url text,
+  upi_intent text,
+  checkout_url text,
+  credited_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_wallet_topups_user_email on public.wallet_topups (lower(user_email), created_at desc);
+
+grant select on table public.wallet_topups to authenticated;
+grant all privileges on table public.wallet_topups to service_role;
+
+alter table public.wallet_topups enable row level security;
+
+drop policy if exists "wallet_topups_select_policy" on public.wallet_topups;
+create policy "wallet_topups_select_policy" on public.wallet_topups
+  for select to authenticated
+  using (
+    lower(user_email) = lower(auth.jwt() ->> 'email')
+    or lower(coalesce(auth.jwt() ->> 'email', '')) in ('atulay@rezzex.top', 'sunitakumari827168@gmail.com')
+    or (auth.jwt() -> 'app_metadata' ->> 'role') = 'admin'
   );`;
 
 function readEnvUrl(): string {

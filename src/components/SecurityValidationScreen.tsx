@@ -462,14 +462,6 @@ export function SecurityValidationScreen({
                       className="w-full h-full object-contain"
                     />
                   </div>
-                  {regInfo.upiId && (
-                    <div className="w-full bg-[#170B2B] border border-fuchsia-500/30 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                      <span className="font-mono text-fuchsia-200 truncate">{regInfo.upiId}</span>
-                      <button type="button" onClick={handleCopyUpi} className="text-fuchsia-300 shrink-0 cursor-pointer">
-                        {copiedUpi ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      </button>
-                    </div>
-                  )}
                 </div>
                 <div className="relative">
                   <ReceiptText className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />

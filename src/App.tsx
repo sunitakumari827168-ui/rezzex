@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
-import { Crown, LogOut, RefreshCw, Wallet } from "lucide-react";
+import { Crown, LogOut, Plus, RefreshCw, Wallet } from "lucide-react";
 import { AdminPanelView } from "./components/AdminPanelView";
+import { BuyDollarsModal } from "./components/BuyDollarsModal";
 import { KeyGeneratorView } from "./components/KeyGeneratorView";
 import { OrderLedgerView } from "./components/OrderLedgerView";
 import { SecurityValidationScreen } from "./components/SecurityValidationScreen";
@@ -95,6 +96,7 @@ export default function App() {
   const [orders, setOrders] = useState<DeliveredOrder[]>([]);
   const [loadingSync, setLoadingSync] = useState<boolean>(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [showBuyModal, setShowBuyModal] = useState<boolean>(false);
 
   const authToken = LOGIN_BYPASS_ENABLED ? "bypass" : (session?.access_token ?? null);
 
@@ -352,13 +354,24 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
-            <div
-              title={`Active balance`}
-              className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-full bg-[#09150A] border border-[#00FF38]/55 text-[11px] sm:text-xs font-mono tabular-nums font-semibold text-[#00FF38] whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() => setShowBuyModal(true)}
+              title="Buy USDT (₹100 = $4.00)"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-full bg-[#09150A] border border-[#00FF38]/55 hover:border-[#00FF38] text-[11px] sm:text-xs font-mono tabular-nums font-semibold text-[#00FF38] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               <Wallet className="w-3.5 h-3.5 shrink-0" />
               <span>${activeUser.balance.toFixed(2)} USDT</span>
-            </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowBuyModal(true)}
+              className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold text-white bg-gradient-to-r from-emerald-600 to-green-500 hover:from-emerald-500 hover:to-green-400 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>Buy $</span>
+            </button>
 
             <button
               type="button"
@@ -449,6 +462,17 @@ export default function App() {
           />
         )}
       </main>
+
+      <BuyDollarsModal
+        open={showBuyModal}
+        authToken={authToken ?? ""}
+        currentBalance={activeUser.balance}
+        onClose={() => setShowBuyModal(false)}
+        onBalanceCredited={(nextBalance) => {
+          setUser((prev) => (prev ? { ...prev, balance: nextBalance } : prev));
+        }}
+        onUnauthorized={(reason) => (reason ? void expireSession(reason) : void handleSignOut())}
+      />
     </div>
   );
 }

@@ -49,8 +49,17 @@ let rateMultiplier = 1;
 let markupPercent = 20;
 let inrPerUsdt = 100;
 let storefrontEnabled = true;
+const userMarkupOverrides = new Map<string, number>();
 const hiddenProductIds = new Set<number>();
 const restoredProductIds = new Set<number>();
+
+function getEffectiveMarkupPercent(email?: string | null): number {
+  const key = (email ?? "").trim().toLowerCase();
+  if (key && userMarkupOverrides.has(key)) {
+    return userMarkupOverrides.get(key)!;
+  }
+  return markupPercent;
+}
 const orderLedger: DeliveredOrder[] = [];
 let appSettingsLastLoadedAt = 0;
 const APP_SETTINGS_CACHE_TTL_MS = 10_000;
@@ -92,6 +101,7 @@ interface PersistedAppSettings {
   purchasesLocked?: boolean;
   maxKeysPerOrder?: number;
   maxOrderUsdt?: number;
+  userMarkupOverrides?: Record<string, number>;
   auditLog?: AdminAuditEntry[];
   registration?: {
     feeInr: number;
@@ -159,6 +169,16 @@ async function hydrateAppSettingsFromSupabase(force = false): Promise<void> {
     if (typeof cfg.maxOrderUsdt === "number" && Number.isFinite(cfg.maxOrderUsdt)) {
       maxOrderUsdt = Math.max(1, Math.min(500, roundUsdt(cfg.maxOrderUsdt)));
     }
+    if (cfg.userMarkupOverrides && typeof cfg.userMarkupOverrides === "object") {
+      userMarkupOverrides.clear();
+      for (const [rawEmail, rawPct] of Object.entries(cfg.userMarkupOverrides)) {
+        const cleanEmail = rawEmail.trim().toLowerCase();
+        const pct = Number(rawPct);
+        if (cleanEmail && Number.isFinite(pct) && pct >= 0 && pct <= 500) {
+          userMarkupOverrides.set(cleanEmail, Math.round(pct * 100) / 100);
+        }
+      }
+    }
     if (Array.isArray(cfg.auditLog) && adminAuditLog.length === 0) {
       adminAuditLog.push(...cfg.auditLog.slice(0, 30));
     }
@@ -181,6 +201,7 @@ async function persistAppSettingsToSupabase(): Promise<boolean> {
     purchasesLocked,
     maxKeysPerOrder,
     maxOrderUsdt,
+    userMarkupOverrides: Object.fromEntries(userMarkupOverrides),
     auditLog: adminAuditLog.slice(0, 30),
     registration: regSettingsOverride,
   };
@@ -681,12 +702,17 @@ async function requireAdmin(
 function computeTierUsdt(
   tier: { price: number; usd_price?: number },
   applyCustomerRate = true,
+  markupOverridePercent?: number,
 ): number {
   const baseUsd =
     typeof tier.usd_price === "number" && Number.isFinite(tier.usd_price) && tier.usd_price > 0
       ? tier.usd_price
       : tier.price / inrPerUsdt;
-  const multiplier = applyCustomerRate ? rateMultiplier * (1 + markupPercent / 100) : 1;
+  const effectiveMarkup =
+    typeof markupOverridePercent === "number" && Number.isFinite(markupOverridePercent)
+      ? markupOverridePercent
+      : markupPercent;
+  const multiplier = applyCustomerRate ? rateMultiplier * (1 + effectiveMarkup / 100) : 1;
   return Math.max(0.01, roundUsdt(baseUsd * multiplier));
 }
 
@@ -1157,9 +1183,361 @@ async function callTelegramBotApi<T = unknown>(
   }
 }
 
+// =========================================================================
+// FamGateway Automated UPI Top-Up (₹100 = $4.00 USDT → ₹25 per $1)
+// =========================================================================
+const TOPUP_INR_PER_USD = 25;
+const TOPUP_MIN_INR = 25;
+const TOPUP_MAX_INR = 10000;
+
+interface WalletTopupRecord {
+  order_id: string;
+  user_email: string;
+  username: string;
+  amount_inr: number;
+  payable_amount: number;
+  credit_usd: number;
+  status: "pending" | "credited" | "failed";
+  utr: string | null;
+  upi_id: string | null;
+  qr_url: string | null;
+  upi_intent: string | null;
+  checkout_url: string | null;
+  credited_at: string | null;
+  created_at: string;
+}
+
+const walletTopupsFallback = new Map<string, WalletTopupRecord>();
+
+function getFamGatewayApiKey(): string {
+  return (process.env.FAMGATEWAY_API_KEY ?? "").trim();
+}
+
+function getFamGatewayBaseUrl(): string {
+  const raw = (process.env.FAMGATEWAY_BASE_URL ?? "https://famgateway.in").trim().replace(/\/+$/, "");
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, "");
+    }
+  } catch {
+    // Fallback to default
+  }
+  return "https://famgateway.in";
+}
+
+function sanitizeSafeUrl(raw: unknown, allowUpi = false): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (allowUpi && /^upi:\/\/pay\?/i.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return trimmed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function toTopupView(row: WalletTopupRecord) {
+  return {
+    orderId: row.order_id,
+    amountInr: row.amount_inr,
+    payableAmount: row.payable_amount,
+    creditUsd: row.credit_usd,
+    status: row.status,
+    utr: row.utr,
+    upiId: row.upi_id,
+    qrUrl: row.qr_url,
+    upiIntent: row.upi_intent,
+    checkoutUrl: row.checkout_url,
+    creditedAt: row.credited_at,
+    createdAt: row.created_at,
+  };
+}
+
+function normalizeTopupRow(raw: Record<string, unknown>): WalletTopupRecord {
+  const st = String(raw.status ?? "pending").toLowerCase();
+  const status: "pending" | "credited" | "failed" =
+    st === "credited" ? "credited" : st === "failed" ? "failed" : "pending";
+  return {
+    order_id: String(raw.order_id ?? ""),
+    user_email: String(raw.user_email ?? "").toLowerCase(),
+    username: String(raw.username ?? ""),
+    amount_inr: roundUsdt(Number(raw.amount_inr) || 0),
+    payable_amount: roundUsdt(Number(raw.payable_amount) || Number(raw.amount_inr) || 0),
+    credit_usd: roundUsdt(Number(raw.credit_usd) || 0),
+    status,
+    utr: typeof raw.utr === "string" ? raw.utr : null,
+    upi_id: typeof raw.upi_id === "string" ? raw.upi_id : null,
+    qr_url: sanitizeSafeUrl(raw.qr_url, false),
+    upi_intent: sanitizeSafeUrl(raw.upi_intent, true),
+    checkout_url: sanitizeSafeUrl(raw.checkout_url, false),
+    credited_at: typeof raw.credited_at === "string" ? raw.credited_at : null,
+    created_at: typeof raw.created_at === "string" ? raw.created_at : new Date().toISOString(),
+  };
+}
+
+async function saveTopupRecord(record: WalletTopupRecord): Promise<boolean> {
+  walletTopupsFallback.set(record.order_id, record);
+  const adminClient = createSupabaseAdminClient();
+  if (!adminClient) return false;
+  try {
+    const { error } = await adminClient.from("wallet_topups").upsert(record, { onConflict: "order_id" });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+async function loadTopupRecord(orderId: string): Promise<WalletTopupRecord | null> {
+  const adminClient = createSupabaseAdminClient();
+  if (adminClient) {
+    try {
+      const { data, error } = await adminClient
+        .from("wallet_topups")
+        .select("*")
+        .eq("order_id", orderId)
+        .maybeSingle();
+      if (!error && data && typeof data === "object") {
+        const rec = normalizeTopupRow(data as Record<string, unknown>);
+        walletTopupsFallback.set(rec.order_id, rec);
+        return rec;
+      }
+    } catch {
+      // Fallback to memory
+    }
+  }
+  return walletTopupsFallback.get(orderId) ?? null;
+}
+
+async function listUserTopups(email: string): Promise<WalletTopupRecord[]> {
+  const emailLower = email.trim().toLowerCase();
+  const adminClient = createSupabaseAdminClient();
+  if (adminClient) {
+    try {
+      const { data, error } = await adminClient
+        .from("wallet_topups")
+        .select("*")
+        .ilike("user_email", emailLower)
+        .order("created_at", { ascending: false })
+        .limit(20);
+      if (!error && Array.isArray(data)) {
+        return data.map((r) => normalizeTopupRow(r as Record<string, unknown>));
+      }
+    } catch {
+      // Fallback to memory
+    }
+  }
+  return Array.from(walletTopupsFallback.values())
+    .filter((r) => r.user_email.toLowerCase() === emailLower)
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+    .slice(0, 20);
+}
+
+async function callFamGatewayVerify(orderId: string): Promise<{
+  ok: boolean;
+  paid: boolean;
+  failed: boolean;
+  paidAmount: number | null;
+  utr: string | null;
+  message?: string;
+}> {
+  const apiKey = getFamGatewayApiKey();
+  const baseUrl = getFamGatewayBaseUrl();
+  if (!apiKey) {
+    return { ok: false, paid: false, failed: false, paidAmount: null, utr: null, message: "Automated payment service is not configured." };
+  }
+
+  const endpoints = [
+    `${baseUrl}/api/verify-order.php?order_id=${encodeURIComponent(orderId)}`,
+    `${baseUrl}/api/status?order_id=${encodeURIComponent(orderId)}`,
+  ];
+
+  for (const url of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        headers: {
+          "X-Api-Key": apiKey,
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json",
+        },
+        signal: controller.signal,
+      });
+      if (res.status === 404) continue;
+      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!res.ok || !body) {
+        return {
+          ok: false,
+          paid: false,
+          failed: false,
+          paidAmount: null,
+          utr: null,
+          message:
+            (body && typeof body.message === "string" && body.message) ||
+            `Payment verification returned HTTP ${res.status}.`,
+        };
+      }
+      const dataObj =
+        body.data && typeof body.data === "object"
+          ? (body.data as Record<string, unknown>)
+          : body;
+      const rawStatus = String(
+        dataObj.payment_status ?? dataObj.order_status ?? dataObj.status ?? body.payment_status ?? body.status ?? "",
+      ).toLowerCase();
+      const paidFlag =
+        dataObj.paid === true ||
+        dataObj.verified === true ||
+        ["success", "paid", "completed", "verified", "captured", "settled"].includes(rawStatus);
+      const failedFlag = ["failed", "expired", "cancelled", "canceled", "rejected"].includes(rawStatus);
+      const amtNum = Number(
+        dataObj.payable_amount ?? dataObj.paid_amount ?? dataObj.amount ?? body.payable_amount ?? body.amount,
+      );
+      const utrRaw = dataObj.utr ?? dataObj.bank_ref ?? dataObj.txn_id ?? body.utr;
+      return {
+        ok: true,
+        paid: paidFlag && !failedFlag,
+        failed: failedFlag,
+        paidAmount: Number.isFinite(amtNum) && amtNum > 0 ? amtNum : null,
+        utr: typeof utrRaw === "string" && utrRaw.trim() ? utrRaw.trim().slice(0, 64) : null,
+        message: typeof body.message === "string" ? body.message : undefined,
+      };
+    } catch {
+      return {
+        ok: false,
+        paid: false,
+        failed: false,
+        paidAmount: null,
+        utr: null,
+        message: "Could not reach payment service to verify payment.",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return {
+    ok: false,
+    paid: false,
+    failed: false,
+    paidAmount: null,
+    utr: null,
+    message: "Payment verification service did not respond.",
+  };
+}
+
+async function creditTopupOrderIfPending(
+  record: WalletTopupRecord,
+  utr: string | null,
+  source: "VERIFY" | "WEBHOOK",
+): Promise<{ creditedNow: boolean; alreadyCredited: boolean; balance: number; error?: string }> {
+  const adminClient = createSupabaseAdminClient();
+  const nowIso = new Date().toISOString();
+
+  if (record.status === "credited") {
+    let cur = 0;
+    if (adminClient) {
+      const { data: w } = await adminClient
+        .from("wallets")
+        .select("balance")
+        .ilike("email", record.user_email)
+        .limit(1);
+      cur = Array.isArray(w) && w[0] ? roundUsdt(Number(w[0].balance) || 0) : 0;
+    }
+    return { creditedNow: false, alreadyCredited: true, balance: cur };
+  }
+
+  if (!adminClient) {
+    return { creditedNow: false, alreadyCredited: false, balance: 0, error: "SUPABASE_SERVICE_ROLE_KEY is required to auto-credit wallets." };
+  }
+
+  // Atomic conditional status flip prevents double-credit when webhook and verify race
+  const { data: flipped, error: flipErr } = await adminClient
+    .from("wallet_topups")
+    .update({ status: "credited", utr: utr ?? record.utr, credited_at: nowIso })
+    .eq("order_id", record.order_id)
+    .eq("status", "pending")
+    .select("order_id");
+
+  if (flipErr) {
+    return { creditedNow: false, alreadyCredited: false, balance: 0, error: flipErr.message };
+  }
+
+  if (!Array.isArray(flipped) || flipped.length === 0) {
+    const latest = await loadTopupRecord(record.order_id);
+    if (latest?.status === "credited") {
+      const { data: w } = await adminClient
+        .from("wallets")
+        .select("balance")
+        .ilike("email", record.user_email)
+        .limit(1);
+      const cur = Array.isArray(w) && w[0] ? roundUsdt(Number(w[0].balance) || 0) : 0;
+      return { creditedNow: false, alreadyCredited: true, balance: cur };
+    }
+    return { creditedNow: false, alreadyCredited: false, balance: 0, error: "Top-up order is no longer pending." };
+  }
+
+  const { data: existingRows, error: wSelErr } = await adminClient
+    .from("wallets")
+    .select("email, username, balance")
+    .ilike("email", record.user_email)
+    .limit(1);
+  if (wSelErr) {
+    await adminClient.from("wallet_topups").update({ status: "pending", credited_at: null }).eq("order_id", record.order_id);
+    return { creditedNow: false, alreadyCredited: false, balance: 0, error: wSelErr.message };
+  }
+
+  const existing = Array.isArray(existingRows) ? existingRows[0] : null;
+  const targetEmail = existing?.email ? String(existing.email) : record.user_email.toLowerCase();
+  const curBal = existing ? roundUsdt(Number(existing.balance) || 0) : 0;
+  const nextBal = roundUsdt(curBal + record.credit_usd);
+
+  const writeRes = existing
+    ? await adminClient
+        .from("wallets")
+        .update({ username: record.username || existing.username, balance: nextBal, updated_at: nowIso })
+        .eq("email", targetEmail)
+    : await adminClient
+        .from("wallets")
+        .insert({ email: targetEmail, username: record.username, balance: nextBal, updated_at: nowIso });
+
+  if (writeRes.error) {
+    await adminClient.from("wallet_topups").update({ status: "pending", credited_at: null }).eq("order_id", record.order_id);
+    return { creditedNow: false, alreadyCredited: false, balance: curBal, error: writeRes.error.message };
+  }
+
+  walletTopupsFallback.set(record.order_id, {
+    ...record,
+    status: "credited",
+    utr: utr ?? record.utr,
+    credited_at: nowIso,
+  });
+
+  recordAuditEvent(
+    record.username || "customer",
+    `TOPUP_${source}`,
+    `₹${record.payable_amount.toFixed(2)} → +$${record.credit_usd.toFixed(2)} USDT (${record.order_id})`,
+  );
+  await persistAppSettingsToSupabase();
+
+  return { creditedNow: true, alreadyCredited: false, balance: nextBal };
+}
+
 export function createApiApp(): Express {
   const app = express();
-  app.use(express.json({ limit: "1mb" }));
+  app.use(
+    express.json({
+      limit: "1mb",
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    }),
+  );
 
   // Health Check
   app.get("/api/health", (_req: Request, res: Response) => {
@@ -1489,6 +1867,10 @@ export function createApiApp(): Express {
       return;
     }
 
+    const effectiveMarkup = getEffectiveMarkupPercent(req.sessionUser?.email);
+    const hasCustomRate = Boolean(
+      req.sessionUser?.email && userMarkupOverrides.has(req.sessionUser.email.toLowerCase()),
+    );
     const visibleProducts = cat.products
       .filter((p) => !isProductHidden(p))
       .map((p) => ({
@@ -1497,7 +1879,7 @@ export function createApiApp(): Express {
           ...d,
           inr_price: d.price,
           usd_price: d.usd_price,
-          price: computeTierUsdt(d, true),
+          price: computeTierUsdt(d, true, effectiveMarkup),
         })),
       }));
 
@@ -1505,7 +1887,8 @@ export function createApiApp(): Express {
       status: "success",
       storefrontEnabled,
       rateMultiplier,
-      markupPercent,
+      markupPercent: effectiveMarkup,
+      hasCustomRate,
       inrPerUsdt,
       products: visibleProducts,
     });
@@ -1622,7 +2005,8 @@ export function createApiApp(): Express {
     }
 
     const upstreamProductId = Number(tier.key);
-    const unitCostUsdt = computeTierUsdt(tier, true);
+    const effectiveMarkup = getEffectiveMarkupPercent(user.email);
+    const unitCostUsdt = computeTierUsdt(tier, true, effectiveMarkup);
     const totalCostUsdt = roundUsdt(unitCostUsdt * quantity);
 
     if (totalCostUsdt > maxOrderUsdt) {
@@ -1747,6 +2131,7 @@ export function createApiApp(): Express {
       allocatedCustomerUsdt: snapshot.allocatedCustomerUsdt,
       rateMultiplier,
       markupPercent,
+      userMarkupOverrides: Object.fromEntries(userMarkupOverrides),
       inrPerUsdt,
       storefrontEnabled,
       productsCount: catalogProducts.filter((p) => !p.hidden).length,
@@ -2225,6 +2610,55 @@ export function createApiApp(): Express {
     res.json({ status: "success", persisted, markupPercent });
   });
 
+  app.post("/api/admin/user-rate", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const username =
+      typeof req.body?.username === "string" && req.body.username.trim()
+        ? req.body.username.trim()
+        : email.split("@")[0] || "user";
+    if (!email) {
+      res.status(400).json({ status: "error", message: "Valid user email is required." });
+      return;
+    }
+
+    const rawVal = req.body?.markupPercent;
+    if (rawVal === null || rawVal === "") {
+      userMarkupOverrides.delete(email);
+      recordAuditEvent("admin", "USER_RATE_UPDATE", `${username} → Default (${markupPercent}%)`);
+      const persisted = await persistAppSettingsToSupabase();
+      res.json({
+        status: "success",
+        persisted,
+        email,
+        markupPercent: null,
+        userMarkupOverrides: Object.fromEntries(userMarkupOverrides),
+      });
+      return;
+    }
+
+    const num = Number(rawVal);
+    if (!Number.isFinite(num) || num < 0 || num > 500) {
+      res.status(400).json({
+        status: "error",
+        message: "Custom rate markup must be between 0% and 500%.",
+      });
+      return;
+    }
+
+    const rounded = Math.round(num * 100) / 100;
+    userMarkupOverrides.set(email, rounded);
+    recordAuditEvent("admin", "USER_RATE_UPDATE", `${username} → ${rounded}% markup`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({
+      status: "success",
+      persisted,
+      email,
+      markupPercent: rounded,
+      userMarkupOverrides: Object.fromEntries(userMarkupOverrides),
+    });
+  });
+
   app.post("/api/admin/currency-rate", requireAdmin, async (req: Request, res: Response) => {
     const val = Number(req.body?.inrPerUsdt);
     if (!Number.isFinite(val) || val < 1 || val > 10000) {
@@ -2261,6 +2695,277 @@ export function createApiApp(): Express {
     recordAuditEvent("admin", "PRODUCT_VISIBILITY", `PID ${pid} → ${hidden ? "HIDDEN" : "VISIBLE"}`);
     const persisted = await persistAppSettingsToSupabase();
     res.json({ status: "success", persisted, pid, hidden });
+  });
+
+  // =========================================================================
+  // Wallet Top-Up ("Buy Dollars": ₹100 = $4.00 USDT via FamGateway)
+  // =========================================================================
+  app.get("/api/wallet/topups", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.sessionUser!;
+    const rows = await listUserTopups(user.email);
+    res.json({
+      status: "success",
+      configured: Boolean(getFamGatewayApiKey() && createSupabaseAdminClient()),
+      rateInrPerUsd: TOPUP_INR_PER_USD,
+      topups: rows.map(toTopupView),
+    });
+  });
+
+  app.post("/api/wallet/topup/create", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.sessionUser!;
+    const apiKey = getFamGatewayApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        status: "error",
+        message: "Automated UPI payments are temporarily unavailable. Please try again later.",
+      });
+      return;
+    }
+    if (!createSupabaseAdminClient()) {
+      res.status(503).json({
+        status: "error",
+        message: "SUPABASE_SERVICE_ROLE_KEY is required on the server for automated wallet credits.",
+      });
+      return;
+    }
+
+    const amountInr = roundUsdt(Number(req.body?.amountInr));
+    if (!Number.isFinite(amountInr) || amountInr < TOPUP_MIN_INR || amountInr > TOPUP_MAX_INR) {
+      res.status(400).json({
+        status: "error",
+        message: `Enter an amount between ₹${TOPUP_MIN_INR} and ₹${TOPUP_MAX_INR}.`,
+      });
+      return;
+    }
+
+    const creditUsd = roundUsdt(amountInr / TOPUP_INR_PER_USD);
+    const baseUrl = getFamGatewayBaseUrl();
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    let fgBody: Record<string, unknown> | null = null;
+    try {
+      const fgRes = await fetch(`${baseUrl}/api/create-order`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Api-Key": apiKey,
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          amount: amountInr,
+          customer_name: user.username,
+          customer_email: user.email,
+          note: `REZZEX USDT Top-up ($${creditUsd.toFixed(2)})`,
+        }),
+        signal: controller.signal,
+      });
+      fgBody = (await fgRes.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!fgRes.ok || !fgBody) {
+        const msg =
+          (fgBody && typeof fgBody.message === "string" && fgBody.message) ||
+          (fgBody && typeof fgBody.error === "string" && fgBody.error) ||
+          `Payment order creation failed (HTTP ${fgRes.status}).`;
+        res.status(502).json({ status: "error", message: msg });
+        return;
+      }
+    } catch {
+      res.status(502).json({ status: "error", message: "Could not reach payment service to create order." });
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const dataObj =
+      fgBody.data && typeof fgBody.data === "object"
+        ? (fgBody.data as Record<string, unknown>)
+        : fgBody;
+    const orderId = String(dataObj.order_id ?? dataObj.orderId ?? dataObj.id ?? "").trim();
+    if (!orderId) {
+      res.status(502).json({
+        status: "error",
+        message: "Payment service did not return a valid order ID. Please try again.",
+      });
+      return;
+    }
+
+    const payableNum = Number(dataObj.payable_amount ?? dataObj.amount ?? amountInr);
+    const payableAmount =
+      Number.isFinite(payableNum) && payableNum > 0 ? roundUsdt(payableNum) : amountInr;
+    const record: WalletTopupRecord = {
+      order_id: orderId,
+      user_email: user.email.toLowerCase(),
+      username: user.username,
+      amount_inr: amountInr,
+      payable_amount: payableAmount,
+      credit_usd: creditUsd,
+      status: "pending",
+      utr: null,
+      upi_id: typeof dataObj.upi_id === "string" ? dataObj.upi_id.trim() : null,
+      qr_url: sanitizeSafeUrl(dataObj.qr_url, false),
+      upi_intent: sanitizeSafeUrl(dataObj.upi_intent, true),
+      checkout_url: sanitizeSafeUrl(dataObj.checkout_url, false),
+      credited_at: null,
+      created_at: new Date().toISOString(),
+    };
+
+    const saved = await saveTopupRecord(record);
+    if (!saved) {
+      res.status(502).json({
+        status: "error",
+        message: "Could not save top-up order in Supabase. Run the updated SQL from Admin Panel (wallet_topups table).",
+      });
+      return;
+    }
+
+    res.json({ status: "success", order: toTopupView(record) });
+  });
+
+  app.post("/api/wallet/topup/verify", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.sessionUser!;
+    const orderId = typeof req.body?.orderId === "string" ? req.body.orderId.trim() : "";
+    if (!orderId || !/^[a-zA-Z0-9._-]{3,100}$/.test(orderId)) {
+      res.status(400).json({ status: "error", message: "Invalid order ID." });
+      return;
+    }
+
+    const record = await loadTopupRecord(orderId);
+    if (!record) {
+      res.status(404).json({ status: "error", message: "Top-up order not found." });
+      return;
+    }
+    if (user.role !== "admin" && record.user_email.toLowerCase() !== user.email.toLowerCase()) {
+      res.status(403).json({ status: "error", message: "Forbidden." });
+      return;
+    }
+
+    if (record.status === "credited") {
+      const creditCheck = await creditTopupOrderIfPending(record, record.utr, "VERIFY");
+      res.json({
+        status: "success",
+        paymentStatus: "credited",
+        creditedUsd: record.credit_usd,
+        utr: record.utr,
+        balance: creditCheck.balance,
+      });
+      return;
+    }
+
+    const verify = await callFamGatewayVerify(orderId);
+    if (!verify.ok) {
+      res.status(502).json({ status: "error", message: verify.message ?? "Verification failed." });
+      return;
+    }
+
+    if (verify.failed) {
+      const adminClient = createSupabaseAdminClient();
+      if (adminClient) {
+        await adminClient.from("wallet_topups").update({ status: "failed" }).eq("order_id", orderId).eq("status", "pending");
+      }
+      walletTopupsFallback.set(orderId, { ...record, status: "failed" });
+      res.json({
+        status: "success",
+        paymentStatus: "failed",
+        message: verify.message ?? "Payment failed or expired.",
+      });
+      return;
+    }
+
+    if (!verify.paid) {
+      res.json({
+        status: "success",
+        paymentStatus: "pending",
+        message: "Payment not confirmed yet. Complete the UPI payment and try again.",
+      });
+      return;
+    }
+
+    // Ensure paid amount matches expected payable INR (within ₹1 tolerance for unique paise adjustment)
+    if (verify.paidAmount !== null && verify.paidAmount + 1 < record.payable_amount) {
+      res.status(400).json({
+        status: "error",
+        message: `Paid amount (₹${verify.paidAmount.toFixed(2)}) is below required ₹${record.payable_amount.toFixed(2)}.`,
+      });
+      return;
+    }
+
+    const creditRes = await creditTopupOrderIfPending(record, verify.utr, "VERIFY");
+    if (creditRes.error) {
+      res.status(502).json({ status: "error", message: creditRes.error });
+      return;
+    }
+
+    res.json({
+      status: "success",
+      paymentStatus: "credited",
+      creditedUsd: record.credit_usd,
+      utr: verify.utr,
+      balance: creditRes.balance,
+    });
+  });
+
+  // FamGateway Real-Time Webhook (HMAC-SHA256 verified with FAMGATEWAY_API_KEY)
+  app.post("/api/webhooks/famgateway", async (req: Request, res: Response) => {
+    const apiKey = getFamGatewayApiKey();
+    if (!apiKey) {
+      res.status(503).json({ status: "error", message: "Webhook secret not configured." });
+      return;
+    }
+
+    const providedSig = String(req.headers["x-famgateway-signature"] ?? "").trim();
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+    if (!providedSig || !rawBody) {
+      res.status(401).json({ status: "error", message: "Missing webhook signature." });
+      return;
+    }
+
+    const expectedSig = crypto.createHmac("sha256", apiKey).update(rawBody).digest("hex");
+    const providedBuf = Buffer.from(providedSig, "utf8");
+    const expectedBuf = Buffer.from(expectedSig, "utf8");
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      res.status(401).json({ status: "error", message: "Invalid webhook signature." });
+      return;
+    }
+
+    const payload = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    const dataObj =
+      payload.data && typeof payload.data === "object"
+        ? (payload.data as Record<string, unknown>)
+        : payload;
+    const orderId = String(dataObj.order_id ?? dataObj.orderId ?? "").trim();
+    const rawStatus = String(
+      dataObj.payment_status ?? dataObj.order_status ?? dataObj.status ?? payload.status ?? "",
+    ).toLowerCase();
+    const isPaid =
+      dataObj.paid === true ||
+      ["success", "paid", "completed", "verified", "captured", "settled"].includes(rawStatus);
+
+    if (!orderId || !isPaid) {
+      res.json({ status: "ignored" });
+      return;
+    }
+
+    const record = await loadTopupRecord(orderId);
+    if (!record) {
+      res.json({ status: "unknown_order" });
+      return;
+    }
+
+    const whAmt = Number(dataObj.payable_amount ?? dataObj.paid_amount ?? dataObj.amount);
+    if (Number.isFinite(whAmt) && whAmt > 0 && whAmt + 1 < record.payable_amount) {
+      res.status(400).json({ status: "error", message: "Webhook paid amount mismatch." });
+      return;
+    }
+
+    const utrRaw = dataObj.utr ?? dataObj.bank_ref ?? dataObj.txn_id;
+    const utr = typeof utrRaw === "string" && utrRaw.trim() ? utrRaw.trim().slice(0, 64) : null;
+    const creditRes = await creditTopupOrderIfPending(record, utr, "WEBHOOK");
+    if (creditRes.error) {
+      res.status(502).json({ status: "error", message: creditRes.error });
+      return;
+    }
+    res.json({ status: "success", credited: creditRes.creditedNow, alreadyCredited: creditRes.alreadyCredited });
   });
 
   return app;
