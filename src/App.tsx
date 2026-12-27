@@ -367,6 +367,8 @@ export default function App() {
             <button
               type="button"
               onClick={() => setShowBuyModal(true)}
+              title="Add USDT (₹100 = $4.00)"
+              aria-label="Buy Dollars"
               className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold text-white bg-gradient-to-r from-emerald-600 to-green-500 hover:from-emerald-500 hover:to-green-400 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5 shrink-0" />
