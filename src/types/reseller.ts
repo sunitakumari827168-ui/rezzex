@@ -6,6 +6,7 @@ export interface ProductDuration {
   inr_price?: number;
   stock: number;
   maintenance: boolean;
+  has_custom_price?: boolean;
 }
 
 export interface CatalogProduct {
@@ -74,10 +75,22 @@ export interface AuthStatus {
   adminSetupRequired: boolean;
 }
 
+export type ResellerTier = "standard" | "vip" | "pro";
+
+export interface ProductPriceOverrideRule {
+  mode: "percent" | "fixed";
+  value: number;
+}
+
 export interface AuthUser {
   username: string;
   role: "customer" | "admin";
   balance: number;
+  tier?: ResellerTier;
+  tierSource?: "auto" | "manual";
+  totalDeposits?: number;
+  vipThreshold?: number;
+  proThreshold?: number;
 }
 
 export interface AuthSessionResponse {
@@ -103,5 +116,30 @@ export interface AdminProductItem {
   hidden: boolean;
   base_usdt_range: string;
   customer_usdt_range: string;
+  durations?: Array<{
+    key: string;
+    duration: string;
+    customer_usdt: number;
+  }>;
 }
 
+export interface SiteAnnouncement {
+  enabled: boolean;
+  message: string;
+  tone: "info" | "success" | "warning" | "urgent";
+  mode: "banner" | "popup";
+  updatedAt: string;
+}
+
+export interface PublicResellerApiKey {
+  id: string;
+  email: string;
+  username: string;
+  label: string;
+  prefix: string;
+  enabled: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+  totalOrders: number;
+  totalSpentUsdt: number;
+}

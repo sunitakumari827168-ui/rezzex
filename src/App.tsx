@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
-import { Crown, LogOut, Plus, RefreshCw, Wallet } from "lucide-react";
+import { Crown, KeyRound, LogOut, Megaphone, Plus, RefreshCw, Wallet, X } from "lucide-react";
+import { AccountModal } from "./components/AccountModal";
 import { AdminPanelView } from "./components/AdminPanelView";
 import { BuyDollarsModal } from "./components/BuyDollarsModal";
+import { CustomerApiView, TierBadge } from "./components/CustomerApiView";
 import { KeyGeneratorView } from "./components/KeyGeneratorView";
 import { OrderLedgerView } from "./components/OrderLedgerView";
+import { ResellerTierShowcase } from "./components/ResellerTierShowcase";
 import { SecurityValidationScreen } from "./components/SecurityValidationScreen";
 import {
   ensureSupabaseClient,
@@ -17,9 +20,10 @@ import type {
   CatalogProduct,
   CatalogResponse,
   DeliveredOrder,
+  SiteAnnouncement,
 } from "./types/reseller";
 
-type ActiveTab = "generator" | "orders" | "admin";
+type ActiveTab = "generator" | "orders" | "api" | "admin";
 
 // Supabase login is active and required before accessing the dashboard.
 const LOGIN_BYPASS_ENABLED = false;
@@ -27,6 +31,28 @@ const LOGIN_BYPASS_ENABLED = false;
 const LOGIN_SESSION_TTL_MS = 5 * 60 * 1000;
 const ORDER_RETENTION_MS = 45 * 24 * 60 * 60 * 1000;
 const SESSION_EXPIRED_NOTICE = "Your 5-minute login session has expired. Please sign in again.";
+const ANNOUNCEMENT_DISMISS_KEY = "rezzex_dismissed_announcement";
+
+function getAnnouncementToneClasses(tone: SiteAnnouncement["tone"], isPopup: boolean): string {
+  switch (tone) {
+    case "success":
+      return isPopup
+        ? "border-emerald-500/50 bg-[#0A1710] text-emerald-100"
+        : "border-emerald-500/40 bg-emerald-950/70 text-emerald-100";
+    case "warning":
+      return isPopup
+        ? "border-amber-500/50 bg-[#1A1306] text-amber-100"
+        : "border-amber-500/40 bg-amber-950/70 text-amber-100";
+    case "urgent":
+      return isPopup
+        ? "border-red-500/55 bg-[#1C080C] text-red-100"
+        : "border-red-500/45 bg-red-950/75 text-red-100";
+    default:
+      return isPopup
+        ? "border-fuchsia-500/50 bg-[#0E071B] text-fuchsia-100"
+        : "border-fuchsia-500/35 bg-[#160A2B] text-fuchsia-100";
+  }
+}
 
 function getOrdersStorageKey(username: string): string {
   return `rezzex_orders_v1_${username.trim().toLowerCase()}`;
@@ -97,6 +123,16 @@ export default function App() {
   const [loadingSync, setLoadingSync] = useState<boolean>(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [showBuyModal, setShowBuyModal] = useState<boolean>(false);
+  const [showAccountModal, setShowAccountModal] = useState<boolean>(false);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState<boolean>(false);
+  const [announcement, setAnnouncement] = useState<SiteAnnouncement | null>(null);
+  const [dismissedAnnouncementAt, setDismissedAnnouncementAt] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(ANNOUNCEMENT_DISMISS_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
 
   const authToken = LOGIN_BYPASS_ENABLED ? "bypass" : (session?.access_token ?? null);
 
@@ -148,17 +184,27 @@ export default function App() {
     [expireSession],
   );
 
-  // Hydrate Supabase session only when login is enabled
+  // Hydrate Supabase session & listen for password recovery links
   useEffect(() => {
     if (LOGIN_BYPASS_ENABLED) {
       setCheckingSession(false);
       return;
     }
     let mounted = true;
+    let unsubscribe: (() => void) | null = null;
     (async () => {
       try {
         const client = await ensureSupabaseClient();
         if (!mounted || !client) return;
+        const { data: subData } = client.auth.onAuthStateChange((event, nextSession) => {
+          if (!mounted) return;
+          if (event === "PASSWORD_RECOVERY" && nextSession) {
+            applyAuthenticatedSession(nextSession);
+            setPasswordRecoveryMode(true);
+            setShowAccountModal(true);
+          }
+        });
+        unsubscribe = () => subData.subscription.unsubscribe();
         const { data } = await client.auth.getSession();
         if (mounted && data.session) {
           applyAuthenticatedSession(data.session);
@@ -169,6 +215,7 @@ export default function App() {
     })();
     return () => {
       mounted = false;
+      unsubscribe?.();
     };
   }, [applyAuthenticatedSession]);
 
@@ -194,7 +241,7 @@ export default function App() {
           Authorization: `Bearer ${authToken}`,
           "Content-Type": "application/json",
         };
-        const [meRes, catRes, ordRes] = await Promise.all([
+        const [meRes, catRes, ordRes, annRes] = await Promise.all([
           fetch("/api/store/me", { headers: { Authorization: `Bearer ${authToken}` } }),
           fetch("/api/store/catalog", {
             method: "POST",
@@ -202,6 +249,7 @@ export default function App() {
             body: JSON.stringify({ force: forceCatalog }),
           }),
           fetch("/api/store/orders", { headers: { Authorization: `Bearer ${authToken}` } }),
+          fetch("/api/store/announcement"),
         ]);
 
         if (!LOGIN_BYPASS_ENABLED && (meRes.status === 401 || catRes.status === 401)) {
@@ -237,6 +285,13 @@ export default function App() {
         setOrders(mergedOrders);
         if (resolvedUsername) {
           writeCachedOrders(resolvedUsername, mergedOrders);
+        }
+
+        const annData = await parseJsonSafe<{ status: string; announcement?: SiteAnnouncement }>(
+          annRes,
+        );
+        if (annData?.status === "success" && annData.announcement) {
+          setAnnouncement(annData.announcement);
         }
       } catch {
         setCatalogError("Unable to reach storefront catalog service.");
@@ -282,6 +337,12 @@ export default function App() {
       <SecurityValidationScreen
         sessionNotice={sessionNotice}
         onAuthenticated={(nextSession, nextExpiresAt) => {
+          setDismissedAnnouncementAt("");
+          try {
+            window.localStorage.removeItem(ANNOUNCEMENT_DISMISS_KEY);
+          } catch {
+            // Storage unavailable
+          }
           applyAuthenticatedSession(nextSession, nextExpiresAt);
         }}
       />
@@ -306,11 +367,13 @@ export default function App() {
       ? [
           { id: "generator", label: "Key Generator" },
           { id: "orders", label: "My Keys" },
+          { id: "api", label: "API Access" },
           { id: "admin", label: "Admin Panel" },
         ]
       : [
           { id: "generator", label: "Key Generator" },
           { id: "orders", label: "My Keys" },
+          { id: "api", label: "API Access" },
         ];
 
   return (
@@ -387,15 +450,29 @@ export default function App() {
             </button>
 
             {!LOGIN_BYPASS_ENABLED && (
-              <button
-                type="button"
-                onClick={() => void handleSignOut()}
-                aria-label="Sign Out"
-                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-200 bg-[#170B2B] border border-fuchsia-500/25 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Sign Out</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPasswordRecoveryMode(false);
+                    setShowAccountModal(true);
+                  }}
+                  title="Change Password"
+                  aria-label="Account and Password"
+                  className="inline-flex items-center justify-center p-1.5 sm:px-2.5 sm:py-1.5 text-xs font-semibold text-fuchsia-200 bg-[#170B2B] border border-fuchsia-500/30 hover:bg-[#221140] rounded-xl transition-colors shrink-0 cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  aria-label="Sign Out"
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-200 bg-[#170B2B] border border-fuchsia-500/25 hover:bg-[#221140] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Sign Out</span>
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -421,25 +498,66 @@ export default function App() {
               );
             })}
           </div>
-          <span className="text-[11px] font-mono text-slate-400 truncate max-w-[100px] shrink-0">
-            {activeUser.username}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <TierBadge tier={activeUser.tier} compact />
+            <span className="text-[11px] font-mono text-slate-400 truncate max-w-[80px]">
+              {activeUser.username}
+            </span>
+          </div>
         </nav>
       </header>
 
+      {announcement?.enabled &&
+        announcement.message.trim() &&
+        announcement.mode === "banner" &&
+        dismissedAnnouncementAt !== announcement.updatedAt && (
+          <div
+            className={`w-full border-b px-3 sm:px-6 py-2.5 ${getAnnouncementToneClasses(announcement.tone, false)}`}
+          >
+            <div className="max-w-6xl mx-auto flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0 text-xs sm:text-sm font-medium">
+                <Megaphone className="w-4 h-4 shrink-0" />
+                <span className="break-words">{announcement.message}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss announcement"
+                onClick={() => {
+                  setDismissedAnnouncementAt(announcement.updatedAt);
+                  try {
+                    window.localStorage.setItem(ANNOUNCEMENT_DISMISS_KEY, announcement.updatedAt);
+                  } catch {
+                    // Ignore storage errors
+                  }
+                }}
+                className="p-1 opacity-75 hover:opacity-100 shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
       <main className="flex-1 max-w-6xl w-full min-w-0 mx-auto px-3 sm:px-6 py-6 sm:py-8">
         {activeTab === "generator" && (
-          <KeyGeneratorView
-            loadingCatalog={loadingSync}
-            catalogError={catalogError}
-            storefrontEnabled={storefrontEnabled}
-            products={products}
-            authToken={authToken ?? ""}
-            user={activeUser}
-            onRefreshCatalog={() => void syncStoreData(true)}
-            onOrderCompleted={handleOrderCompleted}
-            onUnauthorized={(reason) => (reason ? void expireSession(reason) : void handleSignOut())}
-          />
+          <div className="space-y-6">
+            <ResellerTierShowcase
+              user={activeUser}
+              onOpenDeposit={() => setShowBuyModal(true)}
+              onOpenApi={() => setActiveTab("api")}
+            />
+            <KeyGeneratorView
+              loadingCatalog={loadingSync}
+              catalogError={catalogError}
+              storefrontEnabled={storefrontEnabled}
+              products={products}
+              authToken={authToken ?? ""}
+              user={activeUser}
+              onRefreshCatalog={() => void syncStoreData(true)}
+              onOrderCompleted={handleOrderCompleted}
+              onUnauthorized={(reason) => (reason ? void expireSession(reason) : void handleSignOut())}
+            />
+          </div>
         )}
 
         {activeTab === "orders" && (
@@ -449,14 +567,27 @@ export default function App() {
           />
         )}
 
+        {activeTab === "api" && (
+          <CustomerApiView
+            authToken={authToken ?? ""}
+            user={activeUser}
+            onOpenBuyModal={() => setShowBuyModal(true)}
+            onUnauthorized={(reason) => (reason ? void expireSession(reason) : void handleSignOut())}
+          />
+        )}
+
         {activeTab === "admin" && activeUser.role === "admin" && (
           <AdminPanelView
             authToken={authToken ?? ""}
             onUnauthorized={(reason) => (reason ? void expireSession(reason) : void handleSignOut())}
             onCatalogChanged={() => void syncStoreData(true)}
+            onAnnouncementChanged={(next) => setAnnouncement(next)}
             onBalanceChanged={(nextBalance) => {
               if (typeof nextBalance === "number") {
-                setUser((prev) => (prev ? { ...prev, balance: nextBalance } : prev));
+                setUser((prev) => {
+                  if (!prev || prev.balance === nextBalance) return prev;
+                  return { ...prev, balance: nextBalance };
+                });
               } else {
                 void syncStoreData(false);
               }
@@ -472,9 +603,72 @@ export default function App() {
         onClose={() => setShowBuyModal(false)}
         onBalanceCredited={(nextBalance) => {
           setUser((prev) => (prev ? { ...prev, balance: nextBalance } : prev));
+          void syncStoreData(false);
         }}
         onUnauthorized={(reason) => (reason ? void expireSession(reason) : void handleSignOut())}
       />
+
+      <AccountModal
+        open={showAccountModal}
+        user={activeUser}
+        recoveryNotice={passwordRecoveryMode}
+        onClose={() => {
+          setShowAccountModal(false);
+          setPasswordRecoveryMode(false);
+        }}
+      />
+
+      {announcement?.enabled &&
+        announcement.message.trim() &&
+        announcement.mode === "popup" &&
+        dismissedAnnouncementAt !== announcement.updatedAt && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+            <div
+              className={`w-full max-w-md border rounded-2xl p-6 space-y-4 shadow-2xl ${getAnnouncementToneClasses(announcement.tone, true)}`}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+                    <Megaphone className="w-4 h-4" />
+                  </div>
+                  <h3 className="font-display text-lg font-bold">Announcement</h3>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close announcement"
+                  onClick={() => {
+                    setDismissedAnnouncementAt(announcement.updatedAt);
+                    try {
+                      window.localStorage.setItem(ANNOUNCEMENT_DISMISS_KEY, announcement.updatedAt);
+                    } catch {
+                      // Ignore storage errors
+                    }
+                  }}
+                  className="p-1 opacity-75 hover:opacity-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-sm leading-relaxed whitespace-pre-wrap break-words opacity-95">
+                {announcement.message}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setDismissedAnnouncementAt(announcement.updatedAt);
+                  try {
+                    window.localStorage.setItem(ANNOUNCEMENT_DISMISS_KEY, announcement.updatedAt);
+                  } catch {
+                    // Ignore storage errors
+                  }
+                }}
+                className="w-full py-2.5 text-xs font-semibold text-white bg-white/15 hover:bg-white/25 border border-white/20 rounded-xl cursor-pointer transition-colors"
+              >
+                Got it
+              </button>
+            </div>
+          </div>
+        )}
     </div>
   );
 }

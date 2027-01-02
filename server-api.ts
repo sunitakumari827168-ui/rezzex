@@ -47,18 +47,157 @@ const sessionWindowByTokenHash = new Map<string, number>();
 let catalogCache: { expiresAt: number; products: CatalogProduct[] } | null = null;
 let rateMultiplier = 1;
 let markupPercent = 20;
+let vipMarkupPercent = 10;
+let proMarkupPercent = 0;
 let inrPerUsdt = 100;
 let storefrontEnabled = true;
 const userMarkupOverrides = new Map<string, number>();
+type ResellerTier = "standard" | "vip" | "pro";
+interface ProductPriceOverrideRule {
+  mode: "percent" | "fixed";
+  value: number;
+}
+const VIP_DEPOSIT_THRESHOLD = 12;
+const PRO_DEPOSIT_THRESHOLD = 20;
+const MAX_SELF_API_KEYS_PER_USER = 5;
+
+const userTierOverrides = new Map<string, ResellerTier>();
+const manualDepositTotals = new Map<string, number>();
+const userProductPriceOverrides = new Map<string, Record<string, ProductPriceOverrideRule>>();
+
 const hiddenProductIds = new Set<number>();
 const restoredProductIds = new Set<number>();
 
-function getEffectiveMarkupPercent(email?: string | null): number {
+function getEffectiveMarkupPercent(email?: string | null, tier?: ResellerTier): number {
   const key = (email ?? "").trim().toLowerCase();
   if (key && userMarkupOverrides.has(key)) {
     return userMarkupOverrides.get(key)!;
   }
+  if (tier === "pro") return proMarkupPercent;
+  if (tier === "vip") return vipMarkupPercent;
   return markupPercent;
+}
+
+async function resolveEffectiveMarkupForEmail(email?: string | null): Promise<{
+  markupPercent: number;
+  tier: ResellerTier;
+  tierSource: "auto" | "manual";
+  hasUserOverride: boolean;
+}> {
+  const key = (email ?? "").trim().toLowerCase();
+  const totalDeposits = await getUserTotalDeposits(key);
+  const tierInfo = resolveUserTier(key, totalDeposits);
+  const hasUserOverride = Boolean(key && userMarkupOverrides.has(key));
+  const resolvedMarkup = getEffectiveMarkupPercent(key, tierInfo.tier);
+  return {
+    markupPercent: resolvedMarkup,
+    tier: tierInfo.tier,
+    tierSource: tierInfo.tierSource,
+    hasUserOverride,
+  };
+}
+
+function getUserProductPriceRule(
+  email: string | null | undefined,
+  productId: number,
+  durationKey?: string | null,
+  durationLabel?: string | null,
+): ProductPriceOverrideRule | null {
+  const key = (email ?? "").trim().toLowerCase();
+  if (!key) return null;
+  const rules = userProductPriceOverrides.get(key);
+  if (!rules) return null;
+  const pidStr = String(productId);
+  if (durationKey && rules[`${pidStr}:${durationKey}`]) {
+    return rules[`${pidStr}:${durationKey}`];
+  }
+  if (durationLabel && rules[`${pidStr}:${durationLabel}`]) {
+    return rules[`${pidStr}:${durationLabel}`];
+  }
+  if (rules[pidStr]) {
+    return rules[pidStr];
+  }
+  return null;
+}
+
+async function loadTopupDepositTotalsByEmail(): Promise<Map<string, number>> {
+  const totals = new Map<string, number>();
+  for (const [email, amount] of manualDepositTotals.entries()) {
+    if (amount > 0) totals.set(email, roundUsdt(amount));
+  }
+  const adminClient = createSupabaseAdminClient();
+  if (!adminClient) return totals;
+  try {
+    const { data, error } = await adminClient
+      .from("wallet_topups")
+      .select("user_email, credit_usd")
+      .eq("status", "credited");
+    if (error || !Array.isArray(data)) return totals;
+    for (const row of data) {
+      const email = String(row.user_email ?? "").trim().toLowerCase();
+      const usd = Number(row.credit_usd) || 0;
+      if (email && usd > 0) {
+        totals.set(email, roundUsdt((totals.get(email) ?? 0) + usd));
+      }
+    }
+  } catch {
+    // Non-fatal fallback to manual totals
+  }
+  return totals;
+}
+
+async function getUserTotalDeposits(email?: string | null): Promise<number> {
+  const key = (email ?? "").trim().toLowerCase();
+  if (!key) return 0;
+  let total = manualDepositTotals.get(key) ?? 0;
+  const adminClient = createSupabaseAdminClient();
+  if (adminClient) {
+    try {
+      const { data, error } = await adminClient
+        .from("wallet_topups")
+        .select("credit_usd")
+        .eq("status", "credited")
+        .ilike("user_email", key);
+      if (!error && Array.isArray(data)) {
+        for (const row of data) {
+          const usd = Number(row.credit_usd) || 0;
+          if (usd > 0) total += usd;
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+  return roundUsdt(Math.max(0, total));
+}
+
+function resolveUserTier(
+  email: string | null | undefined,
+  totalDeposits: number,
+): { tier: ResellerTier; tierSource: "auto" | "manual"; totalDeposits: number } {
+  const key = (email ?? "").trim().toLowerCase();
+  const cleanDeposits = roundUsdt(Math.max(0, totalDeposits));
+  if (key && userTierOverrides.has(key)) {
+    return {
+      tier: userTierOverrides.get(key)!,
+      tierSource: "manual",
+      totalDeposits: cleanDeposits,
+    };
+  }
+  if (cleanDeposits >= PRO_DEPOSIT_THRESHOLD) {
+    return { tier: "pro", tierSource: "auto", totalDeposits: cleanDeposits };
+  }
+  if (cleanDeposits >= VIP_DEPOSIT_THRESHOLD) {
+    return { tier: "vip", tierSource: "auto", totalDeposits: cleanDeposits };
+  }
+  return { tier: "standard", tierSource: "auto", totalDeposits: cleanDeposits };
+}
+
+function addManualDepositTotal(email: string, amountUsdt: number): void {
+  const key = email.trim().toLowerCase();
+  if (!key || !Number.isFinite(amountUsdt) || amountUsdt <= 0) return;
+  const next = roundUsdt((manualDepositTotals.get(key) ?? 0) + amountUsdt);
+  manualDepositTotals.set(key, next);
 }
 const orderLedger: DeliveredOrder[] = [];
 let appSettingsLastLoadedAt = 0;
@@ -91,9 +230,81 @@ function recordAuditEvent(actor: string, action: string, detail: string): void {
   if (adminAuditLog.length > 30) adminAuditLog.length = 30;
 }
 
+interface ResellerApiKeyRecord {
+  id: string;
+  email: string;
+  username: string;
+  label: string;
+  prefix: string;
+  keyHash: string;
+  enabled: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+  totalOrders: number;
+  totalSpentUsdt: number;
+}
+
+interface SiteAnnouncement {
+  enabled: boolean;
+  message: string;
+  tone: "info" | "success" | "warning" | "urgent";
+  mode: "banner" | "popup";
+  updatedAt: string;
+}
+
+const resellerApiKeys: ResellerApiKeyRecord[] = [];
+const lastSubApiOrderByKeyId = new Map<string, number>();
+
+let siteAnnouncement: SiteAnnouncement = {
+  enabled: false,
+  message: "",
+  tone: "info",
+  mode: "banner",
+  updatedAt: new Date(0).toISOString(),
+};
+
+function hashSubApiKey(rawKey: string): string {
+  return crypto.createHash("sha256").update(rawKey).digest("hex");
+}
+
+function toPublicSubApiKey(rec: ResellerApiKeyRecord) {
+  return {
+    id: rec.id,
+    email: rec.email,
+    username: rec.username,
+    label: rec.label,
+    prefix: rec.prefix,
+    enabled: rec.enabled,
+    createdAt: rec.createdAt,
+    lastUsedAt: rec.lastUsedAt,
+    totalOrders: rec.totalOrders,
+    totalSpentUsdt: rec.totalSpentUsdt,
+  };
+}
+
+function findResellerKeyFromHeader(req: Request): ResellerApiKeyRecord | null {
+  const xKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"].trim() : "";
+  const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  const raw = xKey || (bearer.startsWith("rzx_") ? bearer : "");
+  if (!raw || !raw.startsWith("rzx_") || raw.length < 24 || raw.length > 128) return null;
+
+  const providedHashBuf = Buffer.from(hashSubApiKey(raw), "hex");
+  for (const rec of resellerApiKeys) {
+    if (!rec.keyHash || rec.keyHash.length !== 64) continue;
+    const expectedBuf = Buffer.from(rec.keyHash, "hex");
+    if (providedHashBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedHashBuf, expectedBuf)) {
+      return rec;
+    }
+  }
+  return null;
+}
+
 interface PersistedAppSettings {
   rateMultiplier: number;
   markupPercent: number;
+  vipMarkupPercent?: number;
+  proMarkupPercent?: number;
   inrPerUsdt: number;
   storefrontEnabled: boolean;
   hiddenProductIds: number[];
@@ -102,6 +313,11 @@ interface PersistedAppSettings {
   maxKeysPerOrder?: number;
   maxOrderUsdt?: number;
   userMarkupOverrides?: Record<string, number>;
+  userTierOverrides?: Record<string, ResellerTier>;
+  manualDepositTotals?: Record<string, number>;
+  userProductPriceOverrides?: Record<string, Record<string, ProductPriceOverrideRule>>;
+  resellerApiKeys?: ResellerApiKeyRecord[];
+  announcement?: SiteAnnouncement;
   auditLog?: AdminAuditEntry[];
   registration?: {
     feeInr: number;
@@ -130,6 +346,12 @@ async function hydrateAppSettingsFromSupabase(force = false): Promise<void> {
     if (typeof cfg.markupPercent === "number" && Number.isFinite(cfg.markupPercent) && cfg.markupPercent >= 0) {
       markupPercent = Math.round(cfg.markupPercent * 100) / 100;
     }
+    if (typeof cfg.vipMarkupPercent === "number" && Number.isFinite(cfg.vipMarkupPercent) && cfg.vipMarkupPercent >= 0 && cfg.vipMarkupPercent <= 500) {
+      vipMarkupPercent = Math.round(cfg.vipMarkupPercent * 100) / 100;
+    }
+    if (typeof cfg.proMarkupPercent === "number" && Number.isFinite(cfg.proMarkupPercent) && cfg.proMarkupPercent >= 0 && cfg.proMarkupPercent <= 500) {
+      proMarkupPercent = Math.round(cfg.proMarkupPercent * 100) / 100;
+    }
     if (typeof cfg.inrPerUsdt === "number" && Number.isFinite(cfg.inrPerUsdt) && cfg.inrPerUsdt >= 1) {
       inrPerUsdt = Math.round(cfg.inrPerUsdt * 100) / 100;
     }
@@ -151,9 +373,11 @@ async function hydrateAppSettingsFromSupabase(force = false): Promise<void> {
       }
     }
     if (cfg.registration && typeof cfg.registration === "object") {
+      const rawFee = Number(cfg.registration.feeInr);
+      const rawBonus = Number(cfg.registration.bonusUsdt);
       regSettingsOverride = {
-        feeInr: Math.max(1, Math.round(Number(cfg.registration.feeInr) || 250)),
-        bonusUsdt: Math.max(0, roundUsdt(Number(cfg.registration.bonusUsdt) || 10)),
+        feeInr: Number.isFinite(rawFee) && rawFee >= 1 ? Math.round(rawFee) : 250,
+        bonusUsdt: Number.isFinite(rawBonus) && rawBonus >= 0 ? roundUsdt(rawBonus) : 10,
         upiId: typeof cfg.registration.upiId === "string" ? cfg.registration.upiId.trim() : "",
         upiName:
           (typeof cfg.registration.upiName === "string" && cfg.registration.upiName.trim()) ||
@@ -179,6 +403,77 @@ async function hydrateAppSettingsFromSupabase(force = false): Promise<void> {
         }
       }
     }
+    if (cfg.userTierOverrides && typeof cfg.userTierOverrides === "object") {
+      userTierOverrides.clear();
+      for (const [rawEmail, rawTier] of Object.entries(cfg.userTierOverrides)) {
+        const cleanEmail = rawEmail.trim().toLowerCase();
+        if (cleanEmail && (rawTier === "standard" || rawTier === "vip" || rawTier === "pro")) {
+          userTierOverrides.set(cleanEmail, rawTier);
+        }
+      }
+    }
+    if (cfg.manualDepositTotals && typeof cfg.manualDepositTotals === "object") {
+      manualDepositTotals.clear();
+      for (const [rawEmail, rawTotal] of Object.entries(cfg.manualDepositTotals)) {
+        const cleanEmail = rawEmail.trim().toLowerCase();
+        const amt = Number(rawTotal);
+        if (cleanEmail && Number.isFinite(amt) && amt >= 0) {
+          manualDepositTotals.set(cleanEmail, roundUsdt(amt));
+        }
+      }
+    }
+    if (cfg.userProductPriceOverrides && typeof cfg.userProductPriceOverrides === "object") {
+      userProductPriceOverrides.clear();
+      for (const [rawEmail, rawRules] of Object.entries(cfg.userProductPriceOverrides)) {
+        const cleanEmail = rawEmail.trim().toLowerCase();
+        if (!cleanEmail || !rawRules || typeof rawRules !== "object") continue;
+        const cleanRules: Record<string, ProductPriceOverrideRule> = {};
+        for (const [ruleKey, rule] of Object.entries(rawRules)) {
+          if (!rule || typeof rule !== "object") continue;
+          const mode = rule.mode === "fixed" ? "fixed" : rule.mode === "percent" ? "percent" : null;
+          const value = Number(rule.value);
+          if (!mode || !Number.isFinite(value)) continue;
+          if (mode === "fixed" && (value < 0.01 || value > 5000)) continue;
+          if (mode === "percent" && (value < -95 || value > 500)) continue;
+          cleanRules[ruleKey] = { mode, value: roundUsdt(value) };
+        }
+        if (Object.keys(cleanRules).length > 0) {
+          userProductPriceOverrides.set(cleanEmail, cleanRules);
+        }
+      }
+    }
+    if (Array.isArray(cfg.resellerApiKeys)) {
+      resellerApiKeys.length = 0;
+      for (const item of cfg.resellerApiKeys) {
+        if (!item || typeof item !== "object" || !item.id || !item.keyHash || !item.email) continue;
+        resellerApiKeys.push({
+          id: String(item.id),
+          email: String(item.email).toLowerCase(),
+          username: String(item.username || String(item.email).split("@")[0] || "user"),
+          label: String(item.label || "API Key").slice(0, 48),
+          prefix: String(item.prefix || "rzx_••••"),
+          keyHash: String(item.keyHash),
+          enabled: item.enabled !== false,
+          createdAt: String(item.createdAt || new Date().toISOString()),
+          lastUsedAt: typeof item.lastUsedAt === "string" ? item.lastUsedAt : null,
+          totalOrders: Math.max(0, Math.floor(Number(item.totalOrders) || 0)),
+          totalSpentUsdt: Math.max(0, roundUsdt(Number(item.totalSpentUsdt) || 0)),
+        });
+      }
+    }
+    if (cfg.announcement && typeof cfg.announcement === "object") {
+      const toneRaw = String(cfg.announcement.tone ?? "info");
+      const tone: SiteAnnouncement["tone"] =
+        toneRaw === "success" || toneRaw === "warning" || toneRaw === "urgent" ? toneRaw : "info";
+      const mode: SiteAnnouncement["mode"] = cfg.announcement.mode === "popup" ? "popup" : "banner";
+      siteAnnouncement = {
+        enabled: Boolean(cfg.announcement.enabled),
+        message: String(cfg.announcement.message ?? "").trim().slice(0, 400),
+        tone,
+        mode,
+        updatedAt: typeof cfg.announcement.updatedAt === "string" ? cfg.announcement.updatedAt : new Date(0).toISOString(),
+      };
+    }
     if (Array.isArray(cfg.auditLog) && adminAuditLog.length === 0) {
       adminAuditLog.push(...cfg.auditLog.slice(0, 30));
     }
@@ -194,6 +489,8 @@ async function persistAppSettingsToSupabase(): Promise<boolean> {
   const payload: PersistedAppSettings = {
     rateMultiplier,
     markupPercent,
+    vipMarkupPercent,
+    proMarkupPercent,
     inrPerUsdt,
     storefrontEnabled,
     hiddenProductIds: Array.from(hiddenProductIds),
@@ -202,6 +499,11 @@ async function persistAppSettingsToSupabase(): Promise<boolean> {
     maxKeysPerOrder,
     maxOrderUsdt,
     userMarkupOverrides: Object.fromEntries(userMarkupOverrides),
+    userTierOverrides: Object.fromEntries(userTierOverrides),
+    manualDepositTotals: Object.fromEntries(manualDepositTotals),
+    userProductPriceOverrides: Object.fromEntries(userProductPriceOverrides),
+    resellerApiKeys,
+    announcement: siteAnnouncement,
     auditLog: adminAuditLog.slice(0, 30),
     registration: regSettingsOverride,
   };
@@ -1373,15 +1675,17 @@ async function callFamGatewayVerify(orderId: string): Promise<{
       if (res.status === 404) continue;
       const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       if (!res.ok || !body) {
+        const rawMsg = body && typeof body.message === "string" ? body.message : "";
+        const safeMsg = /fam|gmail|dashboard|api.?key/i.test(rawMsg)
+          ? "Payment verification is temporarily unavailable. Please try again shortly."
+          : rawMsg || `Payment verification returned HTTP ${res.status}.`;
         return {
           ok: false,
           paid: false,
           failed: false,
           paidAmount: null,
           utr: null,
-          message:
-            (body && typeof body.message === "string" && body.message) ||
-            `Payment verification returned HTTP ${res.status}.`,
+          message: safeMsg,
         };
       }
       const dataObj =
@@ -1583,17 +1887,76 @@ export function createApiApp(): Express {
       return;
     }
 
+    const cleanIdentifier = identifier.trim().toLowerCase();
     const email = resolveLoginEmail(identifier);
+    const triedEmails = new Set<string>([email]);
     let { data, error } = await anonClient.auth.signInWithPassword({ email, password });
 
-    // Backward-compatibility fallback for accounts created before switching from .local to .top
+    // Backward-compatibility & username/name lookup for accounts using legacy .local or real emails
     if ((error || !data.session || !data.user) && !identifier.includes("@")) {
-      const legacyEmail = `${identifier.trim().toLowerCase()}@rezzex.local`;
-      if (legacyEmail !== email) {
+      const legacyEmail = `${cleanIdentifier}@rezzex.local`;
+      if (!triedEmails.has(legacyEmail)) {
+        triedEmails.add(legacyEmail);
         const retry = await anonClient.auth.signInWithPassword({ email: legacyEmail, password });
         if (!retry.error && retry.data.session && retry.data.user) {
           data = retry.data;
           error = null;
+        }
+      }
+
+      if (error || !data.session || !data.user) {
+        const adminClient = createSupabaseAdminClient();
+        if (adminClient) {
+          const candidateEmails: string[] = [];
+          const pushCandidate = (raw?: string | null) => {
+            const em = String(raw ?? "").trim().toLowerCase();
+            if (em && em.includes("@") && !triedEmails.has(em) && !candidateEmails.includes(em)) {
+              candidateEmails.push(em);
+            }
+          };
+
+          try {
+            const escapedLike = cleanIdentifier.replace(/[\\%_]/g, (ch: string) => `\\${ch}`);
+            const { data: walletMatches } = await adminClient
+              .from("wallets")
+              .select("email, username")
+              .ilike("username", escapedLike)
+              .limit(10);
+            for (const row of walletMatches ?? []) {
+              if (String(row.username ?? "").trim().toLowerCase() === cleanIdentifier) {
+                pushCandidate(row.email);
+              }
+            }
+          } catch {
+            // Non-fatal: continue to auth user metadata lookup
+          }
+
+          if (candidateEmails.length === 0) {
+            try {
+              const { data: listData } = await adminClient.auth.admin.listUsers({ perPage: 200 });
+              for (const u of listData?.users ?? []) {
+                const metaUser = String(u.user_metadata?.username ?? "").trim().toLowerCase();
+                if (metaUser && metaUser === cleanIdentifier) {
+                  pushCandidate(u.email);
+                }
+              }
+            } catch {
+              // Non-fatal
+            }
+          }
+
+          for (const candidateEmail of candidateEmails.slice(0, 3)) {
+            triedEmails.add(candidateEmail);
+            const retry = await anonClient.auth.signInWithPassword({
+              email: candidateEmail,
+              password,
+            });
+            if (!retry.error && retry.data.session && retry.data.user) {
+              data = retry.data;
+              error = null;
+              break;
+            }
+          }
         }
       }
     }
@@ -1601,7 +1964,7 @@ export function createApiApp(): Express {
     if (error || !data.session || !data.user) {
       res.status(401).json({
         status: "error",
-        message: error?.message ?? `Invalid username/email or password for "${identifier}".`,
+        message: "Invalid name/username, email, or password.",
       });
       return;
     }
@@ -1826,7 +2189,10 @@ export function createApiApp(): Express {
 
   // Storefront Profile & Live Balance
   app.get("/api/store/me", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
     const user = req.sessionUser!;
+    const totalDeposits = await getUserTotalDeposits(user.email);
+    const tierInfo = resolveUserTier(user.email, totalDeposits);
     if (user.role === "admin") {
       const snapshot = await computeAdminBalanceSnapshot();
       res.json({
@@ -1836,6 +2202,11 @@ export function createApiApp(): Express {
           username: user.username,
           role: "admin",
           balance: snapshot.availableAdminUsdt,
+          tier: tierInfo.tier,
+          tierSource: tierInfo.tierSource,
+          totalDeposits: tierInfo.totalDeposits,
+          vipThreshold: VIP_DEPOSIT_THRESHOLD,
+          proThreshold: PRO_DEPOSIT_THRESHOLD,
         },
       });
       return;
@@ -1848,6 +2219,11 @@ export function createApiApp(): Express {
         username: user.username,
         role: "customer",
         balance: user.balance,
+        tier: tierInfo.tier,
+        tierSource: tierInfo.tierSource,
+        totalDeposits: tierInfo.totalDeposits,
+        vipThreshold: VIP_DEPOSIT_THRESHOLD,
+        proThreshold: PRO_DEPOSIT_THRESHOLD,
       },
     });
   });
@@ -1867,20 +2243,30 @@ export function createApiApp(): Express {
       return;
     }
 
-    const effectiveMarkup = getEffectiveMarkupPercent(req.sessionUser?.email);
-    const hasCustomRate = Boolean(
-      req.sessionUser?.email && userMarkupOverrides.has(req.sessionUser.email.toLowerCase()),
-    );
+    const pricingInfo = await resolveEffectiveMarkupForEmail(req.sessionUser?.email);
+    const effectiveMarkup = pricingInfo.markupPercent;
+    const hasCustomRate = pricingInfo.hasUserOverride || pricingInfo.tier !== "standard";
     const visibleProducts = cat.products
       .filter((p) => !isProductHidden(p))
       .map((p) => ({
         ...p,
-        durations: (p.durations ?? []).map((d) => ({
-          ...d,
-          inr_price: d.price,
-          usd_price: d.usd_price,
-          price: computeTierUsdt(d, true, effectiveMarkup),
-        })),
+        durations: (p.durations ?? []).map((d) => {
+          const baseUsdt = computeTierUsdt(d, true, effectiveMarkup);
+          const rule = getUserProductPriceRule(req.sessionUser?.email, Number(p.pid), d.key, d.duration);
+          const finalUsdt = rule
+            ? Math.max(
+                0.01,
+                roundUsdt(rule.mode === "fixed" ? rule.value : baseUsdt * (1 + rule.value / 100)),
+              )
+            : baseUsdt;
+          return {
+            ...d,
+            inr_price: d.price,
+            usd_price: d.usd_price,
+            price: finalUsdt,
+            has_custom_price: Boolean(rule),
+          };
+        }),
       }));
 
     res.json({
@@ -2005,8 +2391,20 @@ export function createApiApp(): Express {
     }
 
     const upstreamProductId = Number(tier.key);
-    const effectiveMarkup = getEffectiveMarkupPercent(user.email);
-    const unitCostUsdt = computeTierUsdt(tier, true, effectiveMarkup);
+    const pricingInfo = await resolveEffectiveMarkupForEmail(user.email);
+    const effectiveMarkup = pricingInfo.markupPercent;
+    const baseUnitCostUsdt = computeTierUsdt(tier, true, effectiveMarkup);
+    const productRule = getUserProductPriceRule(user.email, Number(product.pid), tier.key, tier.duration);
+    const unitCostUsdt = productRule
+      ? Math.max(
+          0.01,
+          roundUsdt(
+            productRule.mode === "fixed"
+              ? productRule.value
+              : baseUnitCostUsdt * (1 + productRule.value / 100),
+          ),
+        )
+      : baseUnitCostUsdt;
     const totalCostUsdt = roundUsdt(unitCostUsdt * quantity);
 
     if (totalCostUsdt > maxOrderUsdt) {
@@ -2104,10 +2502,11 @@ export function createApiApp(): Express {
   // Admin Overview
   app.get("/api/admin/overview", requireAdmin, async (_req: Request, res: Response) => {
     await hydrateAppSettingsFromSupabase(true);
-    const [snapshot, catData, recentOrders] = await Promise.all([
+    const [snapshot, catData, recentOrders, depositTotalsMap] = await Promise.all([
       computeAdminBalanceSnapshot(),
       fetchCatalogCached(false),
       loadOrdersWithRetention(),
+      loadTopupDepositTotalsByEmail(),
     ]);
 
     const catalogProducts: AdminProductItem[] = (catData.products ?? []).map((p) => ({
@@ -2119,6 +2518,11 @@ export function createApiApp(): Express {
       hidden: isProductHidden(p),
       base_usdt_range: formatPriceRangeUsdt(p, false),
       customer_usdt_range: formatPriceRangeUsdt(p, true),
+      durations: (p.durations ?? []).map((d) => ({
+        key: String(d.key ?? ""),
+        duration: d.duration,
+        customer_usdt: computeTierUsdt(d, true),
+      })),
     }));
 
     res.json({
@@ -2131,7 +2535,14 @@ export function createApiApp(): Express {
       allocatedCustomerUsdt: snapshot.allocatedCustomerUsdt,
       rateMultiplier,
       markupPercent,
+      vipMarkupPercent,
+      proMarkupPercent,
       userMarkupOverrides: Object.fromEntries(userMarkupOverrides),
+      userTierOverrides: Object.fromEntries(userTierOverrides),
+      userDepositTotals: Object.fromEntries(depositTotalsMap),
+      userProductPriceOverrides: Object.fromEntries(userProductPriceOverrides),
+      vipThreshold: VIP_DEPOSIT_THRESHOLD,
+      proThreshold: PRO_DEPOSIT_THRESHOLD,
       inrPerUsdt,
       storefrontEnabled,
       productsCount: catalogProducts.filter((p) => !p.hidden).length,
@@ -2367,6 +2778,10 @@ export function createApiApp(): Express {
       return;
     }
 
+    if (delta > 0) {
+      addManualDepositTotal(targetEmail, delta);
+    }
+
     recordAuditEvent(
       "admin",
       "WALLET_ADJUST",
@@ -2374,10 +2789,14 @@ export function createApiApp(): Express {
     );
     await persistAppSettingsToSupabase();
     const snapshot = await computeAdminBalanceSnapshot();
+    const totalDeposits = await getUserTotalDeposits(targetEmail);
+    const tierInfo = resolveUserTier(targetEmail, totalDeposits);
     res.json({
       status: "success",
       email: targetEmail.toLowerCase(),
       balance: nextBalance,
+      totalDeposits: tierInfo.totalDeposits,
+      tier: tierInfo.tier,
       adminBalance: snapshot.availableAdminUsdt,
     });
   });
@@ -2412,12 +2831,23 @@ export function createApiApp(): Express {
   });
 
   app.post("/api/admin/registration-settings", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const rawFee = Number(req.body?.feeInr);
+    const rawBonus = Number(req.body?.bonusUsdt);
+    if (!Number.isFinite(rawFee) || rawFee < 1) {
+      res.status(400).json({ status: "error", message: "Activation fee must be at least ₹1." });
+      return;
+    }
+    if (!Number.isFinite(rawBonus) || rawBonus < 0) {
+      res.status(400).json({ status: "error", message: "Bonus USDT must be 0 or higher." });
+      return;
+    }
     const next = {
       upiId: typeof req.body?.upiId === "string" ? req.body.upiId.trim() : "",
       upiName:
         (typeof req.body?.upiName === "string" && req.body.upiName.trim()) || "REZZEX",
-      feeInr: Math.max(1, Math.round(Number(req.body?.feeInr) || 250)),
-      bonusUsdt: Math.max(0, roundUsdt(Number(req.body?.bonusUsdt) || 10)),
+      feeInr: Math.round(rawFee),
+      bonusUsdt: roundUsdt(rawBonus),
     };
     regSettingsOverride = next;
     recordAuditEvent("admin", "UPI_SETTINGS", `Fee ₹${next.feeInr} → $${next.bonusUsdt.toFixed(2)}`);
@@ -2458,6 +2888,9 @@ export function createApiApp(): Express {
       return;
     }
 
+    if (bonusUsdt > 0) {
+      addManualDepositTotal(email, bonusUsdt);
+    }
     recordAuditEvent("admin", "SIGNUP_APPROVED", `${username} ($${bonusUsdt.toFixed(2)} USDT)`);
     await persistAppSettingsToSupabase();
     const snapshot = await computeAdminBalanceSnapshot();
@@ -2505,6 +2938,43 @@ export function createApiApp(): Express {
     recordAuditEvent("admin", banned ? "USER_BANNED" : "USER_UNBANNED", `User ID ${userId}`);
     await persistAppSettingsToSupabase();
     res.json({ status: "success", banned });
+  });
+
+  // Admin: Reset User Password Directly (#6)
+  app.post("/api/admin/supabase-users/:id/reset-password", requireAdmin, async (req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is required." });
+      return;
+    }
+    const userId = String(req.params.id ?? "").trim();
+    const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+    if (!userId) {
+      res.status(400).json({ status: "error", message: "User ID is required." });
+      return;
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      res.status(400).json({ status: "error", message: "New password must be between 6 and 128 characters." });
+      return;
+    }
+    const { data: uData } = await adminClient.auth.admin.getUserById(userId);
+    const { error } = await adminClient.auth.admin.updateUserById(userId, {
+      password: newPassword,
+    });
+    if (error) {
+      res.status(502).json({ status: "error", message: error.message });
+      return;
+    }
+    const label =
+      (typeof uData?.user?.user_metadata?.username === "string" && uData.user.user_metadata.username) ||
+      uData?.user?.email ||
+      userId;
+    recordAuditEvent("admin", "ADMIN_PASSWORD_RESET", String(label));
+    await persistAppSettingsToSupabase();
+    res.json({
+      status: "success",
+      message: `Password updated for "${label}".`,
+    });
   });
 
   app.delete("/api/admin/supabase-users/:id", requireAdmin, async (req: Request, res: Response) => {
@@ -2608,6 +3078,26 @@ export function createApiApp(): Express {
     recordAuditEvent("admin", "PRICE_UPDATE", `Markup → ${markupPercent}%`);
     const persisted = await persistAppSettingsToSupabase();
     res.json({ status: "success", persisted, markupPercent });
+  });
+
+  // Admin: Tier-Based Default Markup Pricing (#2 — VIP % / Pro %)
+  app.post("/api/admin/tier-pricing", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const vipVal = Number(req.body?.vipMarkupPercent);
+    const proVal = Number(req.body?.proMarkupPercent);
+    if (!Number.isFinite(vipVal) || vipVal < 0 || vipVal > 500) {
+      res.status(400).json({ status: "error", message: "VIP markup must be between 0% and 500%." });
+      return;
+    }
+    if (!Number.isFinite(proVal) || proVal < 0 || proVal > 500) {
+      res.status(400).json({ status: "error", message: "Pro markup must be between 0% and 500%." });
+      return;
+    }
+    vipMarkupPercent = Math.round(vipVal * 100) / 100;
+    proMarkupPercent = Math.round(proVal * 100) / 100;
+    recordAuditEvent("admin", "TIER_PRICING_UPDATE", `VIP → ${vipMarkupPercent}%, PRO → ${proMarkupPercent}%`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, vipMarkupPercent, proMarkupPercent });
   });
 
   app.post("/api/admin/user-rate", requireAdmin, async (req: Request, res: Response) => {
@@ -2763,10 +3253,13 @@ export function createApiApp(): Express {
       });
       fgBody = (await fgRes.json().catch(() => null)) as Record<string, unknown> | null;
       if (!fgRes.ok || !fgBody) {
-        const msg =
+        const rawMsg =
           (fgBody && typeof fgBody.message === "string" && fgBody.message) ||
           (fgBody && typeof fgBody.error === "string" && fgBody.error) ||
-          `Payment order creation failed (HTTP ${fgRes.status}).`;
+          "";
+        const msg = /fam|gmail|dashboard|api.?key/i.test(rawMsg)
+          ? "Automated UPI payments are temporarily unavailable. Please try again shortly."
+          : rawMsg || `Payment order creation failed (HTTP ${fgRes.status}).`;
         res.status(502).json({ status: "error", message: msg });
         return;
       }
@@ -2966,6 +3459,748 @@ export function createApiApp(): Express {
       return;
     }
     res.json({ status: "success", credited: creditRes.creditedNow, alreadyCredited: creditRes.alreadyCredited });
+  });
+
+  // =========================================================================
+  // Feature #9: Broadcast Announcement Banner / Popup
+  // =========================================================================
+  app.get("/api/store/announcement", async (_req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    res.json({ status: "success", announcement: siteAnnouncement });
+  });
+
+  app.post("/api/admin/announcement", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const enabled = Boolean(req.body?.enabled);
+    const message = typeof req.body?.message === "string" ? req.body.message.trim().slice(0, 400) : "";
+    const toneRaw = String(req.body?.tone ?? "info");
+    const tone: SiteAnnouncement["tone"] =
+      toneRaw === "success" || toneRaw === "warning" || toneRaw === "urgent" ? toneRaw : "info";
+    const mode: SiteAnnouncement["mode"] = req.body?.mode === "popup" ? "popup" : "banner";
+
+    if (enabled && !message) {
+      res.status(400).json({ status: "error", message: "Enter an announcement message before enabling." });
+      return;
+    }
+
+    siteAnnouncement = {
+      enabled,
+      message,
+      tone,
+      mode,
+      updatedAt: new Date().toISOString(),
+    };
+    recordAuditEvent("admin", "ANNOUNCEMENT_UPDATE", enabled ? `${mode.toUpperCase()}: ${message.slice(0, 60)}` : "Announcement disabled");
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, announcement: siteAnnouncement });
+  });
+
+  // =========================================================================
+  // Feature #12: Forgot Password Reset Email
+  // =========================================================================
+  app.post("/api/auth/forgot-password", async (req: Request, res: Response) => {
+    const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(rawEmail)) {
+      res.status(400).json({ status: "error", message: "Enter a valid email address associated with your account." });
+      return;
+    }
+    if (
+      rawEmail.endsWith("@rezzex.local") ||
+      rawEmail.endsWith("@rezzex.top") ||
+      rawEmail.endsWith(`@${getAuthDomain()}`)
+    ) {
+      res.status(400).json({
+        status: "error",
+        message: "This username login has no external inbox. Contact the administrator to reset your password.",
+      });
+      return;
+    }
+    const anonClient = createSupabaseAnonClient();
+    if (!anonClient) {
+      res.status(503).json({ status: "error", message: "Password reset service is not configured." });
+      return;
+    }
+    const rawOrigin = typeof req.body?.redirectTo === "string" ? req.body.redirectTo.trim() : "";
+    let safeRedirect: string | undefined;
+    try {
+      if (rawOrigin) {
+        const parsed = new URL(rawOrigin);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          safeRedirect = parsed.origin;
+        }
+      }
+    } catch {
+      safeRedirect = undefined;
+    }
+    await anonClient.auth.resetPasswordForEmail(
+      rawEmail,
+      safeRedirect ? { redirectTo: safeRedirect } : undefined,
+    );
+    res.json({
+      status: "success",
+      message: "If an account exists for that email, a password reset link has been sent.",
+    });
+  });
+
+  // =========================================================================
+  // Feature #8: Reseller Sub-API (Admin Management + Public /api/v1/reseller/*)
+  // =========================================================================
+  app.get("/api/admin/reseller-keys", requireAdmin, async (_req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    res.json({
+      status: "success",
+      keys: resellerApiKeys.map(toPublicSubApiKey),
+    });
+  });
+
+  app.post("/api/admin/reseller-keys/create", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const username =
+      typeof req.body?.username === "string" && req.body.username.trim()
+        ? req.body.username.trim().slice(0, 48)
+        : email.split("@")[0] || "user";
+    const label =
+      typeof req.body?.label === "string" && req.body.label.trim()
+        ? req.body.label.trim().slice(0, 48)
+        : "Reseller Bot";
+    if (!email || !email.includes("@")) {
+      res.status(400).json({ status: "error", message: "Select a valid customer account." });
+      return;
+    }
+
+    const rawApiKey = `rzx_${crypto.randomBytes(24).toString("hex")}`;
+    const record: ResellerApiKeyRecord = {
+      id: `rk_${crypto.randomBytes(8).toString("hex")}`,
+      email,
+      username,
+      label,
+      prefix: `${rawApiKey.slice(0, 12)}••••${rawApiKey.slice(-4)}`,
+      keyHash: hashSubApiKey(rawApiKey),
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      totalOrders: 0,
+      totalSpentUsdt: 0,
+    };
+    resellerApiKeys.unshift(record);
+    recordAuditEvent("admin", "SUB_API_CREATED", `${username} (${label})`);
+    const persisted = await persistAppSettingsToSupabase();
+
+    res.json({
+      status: "success",
+      persisted,
+      apiKey: rawApiKey, // Returned ONCE only — never stored in plaintext!
+      key: toPublicSubApiKey(record),
+      keys: resellerApiKeys.map(toPublicSubApiKey),
+    });
+  });
+
+  app.post("/api/admin/reseller-keys/:id/toggle", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const id = String(req.params.id ?? "").trim();
+    const rec = resellerApiKeys.find((k) => k.id === id);
+    if (!rec) {
+      res.status(404).json({ status: "error", message: "API key not found." });
+      return;
+    }
+    rec.enabled = !rec.enabled;
+    recordAuditEvent("admin", "SUB_API_TOGGLE", `${rec.username} → ${rec.enabled ? "ENABLED" : "PAUSED"}`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, key: toPublicSubApiKey(rec), keys: resellerApiKeys.map(toPublicSubApiKey) });
+  });
+
+  app.delete("/api/admin/reseller-keys/:id", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const id = String(req.params.id ?? "").trim();
+    const idx = resellerApiKeys.findIndex((k) => k.id === id);
+    if (idx < 0) {
+      res.status(404).json({ status: "error", message: "API key not found." });
+      return;
+    }
+    const removed = resellerApiKeys[idx];
+    resellerApiKeys.splice(idx, 1);
+    recordAuditEvent("admin", "SUB_API_REVOKED", `${removed.username} (${removed.label})`);
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({ status: "success", persisted, keys: resellerApiKeys.map(toPublicSubApiKey) });
+  });
+
+  // Public Reseller Sub-API v1 (Authenticated via X-Api-Key: rzx_...)
+  app.get("/api/v1/reseller/balance", async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const rec = findResellerKeyFromHeader(req);
+    if (!rec || !rec.enabled) {
+      res.status(401).json({ status: "error", message: "Invalid or disabled reseller API key." });
+      return;
+    }
+    const adminClient = createSupabaseAdminClient();
+    let balance = 0;
+    if (adminClient) {
+      const { data: wRows } = await adminClient
+        .from("wallets")
+        .select("balance")
+        .ilike("email", rec.email)
+        .limit(1);
+      balance = Array.isArray(wRows) && wRows[0] ? roundUsdt(Number(wRows[0].balance) || 0) : 0;
+    }
+    const balPricing = await resolveEffectiveMarkupForEmail(rec.email);
+    rec.lastUsedAt = new Date().toISOString();
+    res.json({
+      status: "success",
+      username: rec.username,
+      balance,
+      currency: "USDT",
+      tier: balPricing.tier,
+      rateMarkupPercent: balPricing.markupPercent,
+    });
+  });
+
+  app.get("/api/v1/reseller/products", async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const rec = findResellerKeyFromHeader(req);
+    if (!rec || !rec.enabled) {
+      res.status(401).json({ status: "error", message: "Invalid or disabled reseller API key." });
+      return;
+    }
+    const cat = await fetchCatalogCached(false);
+    if (cat.status !== "success" || !Array.isArray(cat.products)) {
+      res.status(502).json({ status: "error", message: cat.message ?? "Catalog temporarily unavailable." });
+      return;
+    }
+    const pricingInfo = await resolveEffectiveMarkupForEmail(rec.email);
+    const effectiveMarkup = pricingInfo.markupPercent;
+    rec.lastUsedAt = new Date().toISOString();
+    const products = cat.products
+      .filter((p) => !isProductHidden(p))
+      .map((p) => ({
+        product_id: Number(p.pid),
+        name: p.name,
+        system: p.system,
+        is_maintenance: Boolean(p.is_maintenance),
+        durations: (p.durations ?? []).map((d) => {
+          const baseUsdt = computeTierUsdt(d, true, effectiveMarkup);
+          const rule = getUserProductPriceRule(rec.email, Number(p.pid), d.key, d.duration);
+          const finalUsdt = rule
+            ? Math.max(
+                0.01,
+                roundUsdt(rule.mode === "fixed" ? rule.value : baseUsdt * (1 + rule.value / 100)),
+              )
+            : baseUsdt;
+          return {
+            duration_key: String(d.key),
+            duration: d.duration,
+            price_usdt: finalUsdt,
+            stock: d.stock,
+            in_stock: !d.maintenance && d.stock > 0,
+          };
+        }),
+      }));
+    res.json({ status: "success", currency: "USDT", products });
+  });
+
+  app.post("/api/v1/reseller/generate", async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const rec = findResellerKeyFromHeader(req);
+    if (!rec || !rec.enabled) {
+      res.status(401).json({ status: "error", message: "Invalid or disabled reseller API key." });
+      return;
+    }
+    if (purchasesLocked || !storefrontEnabled) {
+      res.status(403).json({ status: "error", message: "Key generation is currently paused." });
+      return;
+    }
+    const lastAt = lastSubApiOrderByKeyId.get(rec.id) ?? 0;
+    if (Date.now() - lastAt < PURCHASE_COOLDOWN_MS) {
+      res.status(429).json({ status: "error", message: "Rate limit exceeded. Wait a few seconds." });
+      return;
+    }
+
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "Wallet service is unavailable." });
+      return;
+    }
+
+    const productId = Number(req.body?.product_id ?? req.body?.pid);
+    const durationKey = typeof req.body?.duration_key === "string" ? req.body.duration_key.trim() : "";
+    const durationLabel = typeof req.body?.duration === "string" ? req.body.duration.trim() : "";
+    const quantity = Math.max(1, Math.min(50, Math.floor(Number(req.body?.quantity ?? 1))));
+    if (!Number.isInteger(productId) || productId <= 0 || (!durationKey && !durationLabel)) {
+      res.status(400).json({ status: "error", message: "Provide product_id and duration_key (or duration)." });
+      return;
+    }
+    if (quantity > maxKeysPerOrder) {
+      res.status(400).json({ status: "error", message: `Max ${maxKeysPerOrder} keys per order.` });
+      return;
+    }
+
+    const cat = await fetchCatalogCached(true);
+    if (cat.status !== "success" || !Array.isArray(cat.products)) {
+      res.status(502).json({ status: "error", message: "Catalog service unavailable." });
+      return;
+    }
+    const product = cat.products.find((p) => Number(p.pid) === productId);
+    if (!product || isProductHidden(product)) {
+      res.status(404).json({ status: "error", message: "Product not found." });
+      return;
+    }
+    const tier = (product.durations ?? []).find(
+      (d) => (durationKey && String(d.key) === durationKey) || (durationLabel && d.duration === durationLabel),
+    );
+    if (!tier || tier.maintenance || tier.stock <= 0) {
+      res.status(400).json({ status: "error", message: "Selected plan is out of stock or under maintenance." });
+      return;
+    }
+    if (tier.stock < 999 && quantity > tier.stock) {
+      res.status(400).json({ status: "error", message: `Only ${tier.stock} keys available in stock.` });
+      return;
+    }
+
+    const genPricing = await resolveEffectiveMarkupForEmail(rec.email);
+    const effectiveMarkup = genPricing.markupPercent;
+    const baseUnitCostUsdt = computeTierUsdt(tier, true, effectiveMarkup);
+    const productRule = getUserProductPriceRule(rec.email, Number(product.pid), tier.key, tier.duration);
+    const unitCostUsdt = productRule
+      ? Math.max(
+          0.01,
+          roundUsdt(
+            productRule.mode === "fixed"
+              ? productRule.value
+              : baseUnitCostUsdt * (1 + productRule.value / 100),
+          ),
+        )
+      : baseUnitCostUsdt;
+    const totalCostUsdt = roundUsdt(unitCostUsdt * quantity);
+    if (totalCostUsdt > maxOrderUsdt) {
+      res.status(400).json({ status: "error", message: `Order total exceeds limit ($${maxOrderUsdt.toFixed(2)} USDT).` });
+      return;
+    }
+
+    const { data: wRows, error: wErr } = await adminClient
+      .from("wallets")
+      .select("email, balance")
+      .ilike("email", rec.email)
+      .limit(1);
+    if (wErr) {
+      res.status(502).json({ status: "error", message: "Could not read wallet balance." });
+      return;
+    }
+    const walletRow = Array.isArray(wRows) ? wRows[0] : null;
+    const curBal = walletRow ? roundUsdt(Number(walletRow.balance) || 0) : 0;
+    if (curBal + 0.001 < totalCostUsdt) {
+      res.status(400).json({
+        status: "error",
+        message: `Insufficient balance ($${curBal.toFixed(2)} available, $${totalCostUsdt.toFixed(2)} required).`,
+      });
+      return;
+    }
+
+    lastSubApiOrderByKeyId.set(rec.id, Date.now());
+    const targetEmail = walletRow?.email ? String(walletRow.email) : rec.email;
+    const deductedBal = roundUsdt(Math.max(0, curBal - totalCostUsdt));
+    const { error: dedErr } = await adminClient
+      .from("wallets")
+      .update({ balance: deductedBal, updated_at: new Date().toISOString() })
+      .eq("email", targetEmail);
+    if (dedErr) {
+      res.status(502).json({ status: "error", message: "Could not deduct wallet balance." });
+      return;
+    }
+
+    const buyRes = await generateAdminShopsKeys(Number(tier.key), quantity);
+    if (buyRes.status !== "success" || !Array.isArray(buyRes.keys) || buyRes.keys.length === 0) {
+      // Auto-refund customer wallet on upstream failure
+      await adminClient
+        .from("wallets")
+        .update({ balance: curBal, updated_at: new Date().toISOString() })
+        .eq("email", targetEmail);
+      res.status(502).json({
+        status: "error",
+        message: buyRes.message ?? "Key provider failed. Wallet balance was refunded.",
+      });
+      return;
+    }
+
+    const orderIdStr = String(buyRes.order_id ?? `API-${Date.now()}`);
+    const order: DeliveredOrder = {
+      id: orderIdStr,
+      order_id: orderIdStr,
+      product_id: Number(product.pid),
+      product_name: product.name,
+      duration: tier.duration,
+      quantity,
+      key: buyRes.keys[0] ?? "",
+      keys: buyRes.keys,
+      unit_price: unitCostUsdt,
+      total_price: totalCostUsdt,
+      owner_username: rec.username,
+      source: "customer",
+      created_at: new Date().toISOString(),
+    };
+    orderLedger.unshift(order);
+    await persistOrderToSupabase(order, rec.email);
+
+    rec.lastUsedAt = new Date().toISOString();
+    rec.totalOrders += 1;
+    rec.totalSpentUsdt = roundUsdt(rec.totalSpentUsdt + totalCostUsdt);
+    recordAuditEvent(rec.username, "SUB_API_ORDER", `${product.name} (${tier.duration}) ×${quantity} · $${totalCostUsdt.toFixed(2)}`);
+    await persistAppSettingsToSupabase();
+
+    res.json({
+      status: "success",
+      order_id: orderIdStr,
+      product_name: product.name,
+      duration: tier.duration,
+      quantity,
+      unit_price: unitCostUsdt,
+      total_price: totalCostUsdt,
+      balance_after: deductedBal,
+      keys: buyRes.keys,
+    });
+  });
+
+  // =========================================================================
+  // Admin: Manual Reseller Tier Assignment (Standard / VIP / Pro / Auto)
+  // =========================================================================
+  app.post("/api/admin/user-tier", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const username =
+      typeof req.body?.username === "string" && req.body.username.trim()
+        ? req.body.username.trim().slice(0, 48)
+        : email.split("@")[0] || "user";
+    const tierRaw = String(req.body?.tier ?? "auto").trim().toLowerCase();
+    if (!email || !email.includes("@")) {
+      res.status(400).json({ status: "error", message: "Invalid customer email." });
+      return;
+    }
+    if (tierRaw !== "auto" && tierRaw !== "standard" && tierRaw !== "vip" && tierRaw !== "pro") {
+      res.status(400).json({ status: "error", message: "Tier must be auto, standard, vip, or pro." });
+      return;
+    }
+
+    if (tierRaw === "auto") {
+      userTierOverrides.delete(email);
+      recordAuditEvent("admin", "USER_TIER_RESET", `${username} → AUTO (by deposits)`);
+    } else {
+      userTierOverrides.set(email, tierRaw);
+      recordAuditEvent("admin", "USER_TIER_SET", `${username} → ${tierRaw.toUpperCase()}`);
+    }
+    const persisted = await persistAppSettingsToSupabase();
+    const totalDeposits = await getUserTotalDeposits(email);
+    const resolved = resolveUserTier(email, totalDeposits);
+    res.json({
+      status: "success",
+      persisted,
+      email,
+      tier: resolved.tier,
+      tierSource: resolved.tierSource,
+      totalDeposits: resolved.totalDeposits,
+      userTierOverrides: Object.fromEntries(userTierOverrides),
+    });
+  });
+
+  // =========================================================================
+  // Admin: Per-User, Per-Panel (Specific Product) Custom Price Override
+  // =========================================================================
+  app.post("/api/admin/user-product-price", requireAdmin, async (req: Request, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const username =
+      typeof req.body?.username === "string" && req.body.username.trim()
+        ? req.body.username.trim().slice(0, 48)
+        : email.split("@")[0] || "user";
+    const productId = Number(req.body?.productId);
+    const durationKey =
+      typeof req.body?.durationKey === "string" && req.body.durationKey.trim()
+        ? req.body.durationKey.trim().slice(0, 64)
+        : "";
+    const mode = String(req.body?.mode ?? "").trim().toLowerCase();
+
+    if (!email || !email.includes("@")) {
+      res.status(400).json({ status: "error", message: "Select a valid customer account." });
+      return;
+    }
+    if (!Number.isInteger(productId) || productId <= 0) {
+      res.status(400).json({ status: "error", message: "Select a valid panel/product." });
+      return;
+    }
+
+    const ruleKey = durationKey ? `${productId}:${durationKey}` : String(productId);
+    const existing = { ...(userProductPriceOverrides.get(email) ?? {}) };
+
+    if (mode === "reset") {
+      delete existing[ruleKey];
+      if (Object.keys(existing).length === 0) {
+        userProductPriceOverrides.delete(email);
+      } else {
+        userProductPriceOverrides.set(email, existing);
+      }
+      recordAuditEvent("admin", "USER_PANEL_PRICE_RESET", `${username} · Panel #${productId}${durationKey ? ` (${durationKey})` : ""}`);
+      const persisted = await persistAppSettingsToSupabase();
+      res.json({
+        status: "success",
+        persisted,
+        userProductPriceOverrides: Object.fromEntries(userProductPriceOverrides),
+      });
+      return;
+    }
+
+    if (mode !== "percent" && mode !== "fixed") {
+      res.status(400).json({ status: "error", message: "Mode must be percent, fixed, or reset." });
+      return;
+    }
+    const rawVal = Number(req.body?.value);
+    if (!Number.isFinite(rawVal)) {
+      res.status(400).json({ status: "error", message: "Enter a valid numeric adjustment value." });
+      return;
+    }
+    if (mode === "fixed" && (rawVal < 0.01 || rawVal > 5000)) {
+      res.status(400).json({ status: "error", message: "Fixed price must be between $0.01 and $5000." });
+      return;
+    }
+    if (mode === "percent" && (rawVal < -95 || rawVal > 500)) {
+      res.status(400).json({ status: "error", message: "Percent adjustment must be between -95% and +500%." });
+      return;
+    }
+
+    const rounded = roundUsdt(rawVal);
+    existing[ruleKey] = { mode, value: rounded };
+    userProductPriceOverrides.set(email, existing);
+    recordAuditEvent(
+      "admin",
+      "USER_PANEL_PRICE_SET",
+      `${username} · Panel #${productId}${durationKey ? ` (${durationKey})` : ""} → ${mode === "fixed" ? `$${rounded.toFixed(2)}` : `${rounded >= 0 ? "+" : ""}${rounded}%`}`,
+    );
+    const persisted = await persistAppSettingsToSupabase();
+    res.json({
+      status: "success",
+      persisted,
+      userProductPriceOverrides: Object.fromEntries(userProductPriceOverrides),
+    });
+  });
+
+  // =========================================================================
+  // Customer Self-Service Sub-API Key Management (/api/store/my-api-keys)
+  // =========================================================================
+  app.get("/api/store/my-api-keys", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const myEmail = (req.sessionUser?.email ?? "").trim().toLowerCase();
+    const mine = resellerApiKeys
+      .filter((k) => k.email.toLowerCase() === myEmail)
+      .map(toPublicSubApiKey);
+    res.json({
+      status: "success",
+      keys: mine,
+      maxKeys: MAX_SELF_API_KEYS_PER_USER,
+    });
+  });
+
+  app.post("/api/store/my-api-keys/create", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const user = req.sessionUser!;
+    const myEmail = user.email.trim().toLowerCase();
+    const existingCount = resellerApiKeys.filter((k) => k.email.toLowerCase() === myEmail).length;
+    if (existingCount >= MAX_SELF_API_KEYS_PER_USER) {
+      res.status(400).json({
+        status: "error",
+        message: `You can have up to ${MAX_SELF_API_KEYS_PER_USER} API keys. Revoke an unused key first.`,
+      });
+      return;
+    }
+
+    const label =
+      typeof req.body?.label === "string" && req.body.label.trim()
+        ? req.body.label.trim().slice(0, 48)
+        : "My Website API";
+    const rawApiKey = `rzx_${crypto.randomBytes(24).toString("hex")}`;
+    const record: ResellerApiKeyRecord = {
+      id: `rk_${crypto.randomBytes(8).toString("hex")}`,
+      email: myEmail,
+      username: user.username,
+      label,
+      prefix: `${rawApiKey.slice(0, 12)}••••${rawApiKey.slice(-4)}`,
+      keyHash: hashSubApiKey(rawApiKey),
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      totalOrders: 0,
+      totalSpentUsdt: 0,
+    };
+    resellerApiKeys.unshift(record);
+    recordAuditEvent(user.username, "SELF_API_CREATED", label);
+    const persisted = await persistAppSettingsToSupabase();
+
+    const mine = resellerApiKeys
+      .filter((k) => k.email.toLowerCase() === myEmail)
+      .map(toPublicSubApiKey);
+    res.json({
+      status: "success",
+      persisted,
+      apiKey: rawApiKey, // Shown once only — never stored in plaintext!
+      key: toPublicSubApiKey(record),
+      keys: mine,
+    });
+  });
+
+  app.post("/api/store/my-api-keys/:id/toggle", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const myEmail = (req.sessionUser?.email ?? "").trim().toLowerCase();
+    const id = String(req.params.id ?? "").trim();
+    const rec = resellerApiKeys.find((k) => k.id === id && k.email.toLowerCase() === myEmail);
+    if (!rec) {
+      res.status(404).json({ status: "error", message: "API key not found." });
+      return;
+    }
+    rec.enabled = !rec.enabled;
+    recordAuditEvent(req.sessionUser!.username, "SELF_API_TOGGLE", `${rec.label} → ${rec.enabled ? "ENABLED" : "PAUSED"}`);
+    const persisted = await persistAppSettingsToSupabase();
+    const mine = resellerApiKeys
+      .filter((k) => k.email.toLowerCase() === myEmail)
+      .map(toPublicSubApiKey);
+    res.json({ status: "success", persisted, keys: mine });
+  });
+
+  app.delete("/api/store/my-api-keys/:id", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    await hydrateAppSettingsFromSupabase();
+    const myEmail = (req.sessionUser?.email ?? "").trim().toLowerCase();
+    const id = String(req.params.id ?? "").trim();
+    const idx = resellerApiKeys.findIndex((k) => k.id === id && k.email.toLowerCase() === myEmail);
+    if (idx < 0) {
+      res.status(404).json({ status: "error", message: "API key not found." });
+      return;
+    }
+    const removed = resellerApiKeys[idx];
+    resellerApiKeys.splice(idx, 1);
+    recordAuditEvent(req.sessionUser!.username, "SELF_API_REVOKED", removed.label);
+    const persisted = await persistAppSettingsToSupabase();
+    const mine = resellerApiKeys
+      .filter((k) => k.email.toLowerCase() === myEmail)
+      .map(toPublicSubApiKey);
+    res.json({ status: "success", persisted, keys: mine });
+  });
+
+  // =========================================================================
+  // Admin: Customer Top-Up History & One-Click Manual Approve (#5)
+  // =========================================================================
+  app.get("/api/admin/topups", requireAdmin, async (_req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is required." });
+      return;
+    }
+    try {
+      const { data, error } = await adminClient
+        .from("wallet_topups")
+        .select("order_id, user_email, username, amount_inr, payable_amount, credit_usd, status, utr, credited_at, created_at")
+        .order("created_at", { ascending: false })
+        .limit(100);
+      if (error) {
+        res.status(502).json({ status: "error", message: "Could not load top-up history. Ensure wallet_topups table exists." });
+        return;
+      }
+      res.json({
+        status: "success",
+        topups: (data ?? []).map((row) => ({
+          order_id: String(row.order_id),
+          user_email: String(row.user_email ?? ""),
+          username: String(row.username ?? ""),
+          amount_inr: Number(row.amount_inr) || 0,
+          payable_amount: Number(row.payable_amount) || Number(row.amount_inr) || 0,
+          credit_usd: roundUsdt(Number(row.credit_usd) || 0),
+          status: String(row.status ?? "pending"),
+          utr: row.utr ? String(row.utr) : null,
+          credited_at: row.credited_at ? String(row.credited_at) : null,
+          created_at: row.created_at ? String(row.created_at) : "",
+        })),
+      });
+    } catch {
+      res.status(502).json({ status: "error", message: "Could not load top-up history." });
+    }
+  });
+
+  app.post("/api/admin/topups/:orderId/approve", requireAdmin, async (req: Request, res: Response) => {
+    const adminClient = createSupabaseAdminClient();
+    if (!adminClient) {
+      res.status(503).json({ status: "error", message: "SUPABASE_SERVICE_ROLE_KEY is required." });
+      return;
+    }
+    const orderId = String(req.params.orderId ?? "").trim();
+    if (!orderId) {
+      res.status(400).json({ status: "error", message: "Order ID is required." });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    // Atomic claim: prevents double-crediting if clicked twice or raced with webhook
+    const { data: claimedRows, error: claimErr } = await adminClient
+      .from("wallet_topups")
+      .update({ status: "credited", credited_at: nowIso })
+      .eq("order_id", orderId)
+      .eq("status", "pending")
+      .select("order_id, user_email, username, credit_usd, amount_inr");
+
+    if (claimErr) {
+      res.status(502).json({ status: "error", message: claimErr.message });
+      return;
+    }
+    const claimed = Array.isArray(claimedRows) ? claimedRows[0] : null;
+    if (!claimed) {
+      res.status(409).json({
+        status: "error",
+        message: "Top-up order not found or already credited/processed.",
+      });
+      return;
+    }
+
+    const emailLower = String(claimed.user_email ?? "").trim().toLowerCase();
+    const username = String(claimed.username || emailLower.split("@")[0] || "user");
+    const creditUsd = roundUsdt(Number(claimed.credit_usd) || 0);
+
+    const { data: wRows, error: wSelErr } = await adminClient
+      .from("wallets")
+      .select("email, balance")
+      .ilike("email", emailLower)
+      .limit(1);
+    if (wSelErr) {
+      await adminClient.from("wallet_topups").update({ status: "pending", credited_at: null }).eq("order_id", orderId);
+      res.status(502).json({ status: "error", message: wSelErr.message });
+      return;
+    }
+    const existingWallet = Array.isArray(wRows) ? wRows[0] : null;
+    const targetEmail = existingWallet?.email ? String(existingWallet.email) : emailLower;
+    const curBal = existingWallet ? roundUsdt(Number(existingWallet.balance) || 0) : 0;
+    const nextBal = roundUsdt(curBal + creditUsd);
+
+    let writeErr: { message: string } | null = null;
+    if (existingWallet) {
+      const r = await adminClient
+        .from("wallets")
+        .update({ username, balance: nextBal, updated_at: nowIso })
+        .eq("email", targetEmail);
+      writeErr = r.error;
+    } else {
+      const r = await adminClient
+        .from("wallets")
+        .insert({ email: targetEmail, username, balance: nextBal, updated_at: nowIso });
+      writeErr = r.error;
+    }
+    if (writeErr) {
+      await adminClient.from("wallet_topups").update({ status: "pending", credited_at: null }).eq("order_id", orderId);
+      res.status(502).json({ status: "error", message: writeErr.message });
+      return;
+    }
+
+    recordAuditEvent("admin", "ADMIN_TOPUP_APPROVED", `${username}: +$${creditUsd.toFixed(2)} (#${orderId})`);
+    await persistAppSettingsToSupabase();
+    res.json({
+      status: "success",
+      orderId,
+      email: emailLower,
+      username,
+      creditUsd,
+      balance: nextBal,
+    });
   });
 
   return app;

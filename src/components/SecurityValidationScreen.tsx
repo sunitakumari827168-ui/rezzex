@@ -38,7 +38,7 @@ export function SecurityValidationScreen({
   onAuthenticated,
   sessionNotice,
 }: SecurityValidationScreenProps) {
-  const [stage, setStage] = useState<"login" | "otp" | "register">("login");
+  const [stage, setStage] = useState<"login" | "otp" | "register" | "forgot">("login");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -48,6 +48,9 @@ export function SecurityValidationScreen({
   const [submitting, setSubmitting] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginSuccess, setLoginSuccess] = useState<string | null>(null);
+  const [forgotEmail, setForgotEmail] = useState("");
+  const [forgotError, setForgotError] = useState<string | null>(null);
+  const [forgotSuccess, setForgotSuccess] = useState<string | null>(null);
 
   const [regUsername, setRegUsername] = useState("");
   const [regEmail, setRegEmail] = useState("");
@@ -254,6 +257,108 @@ export function SecurityValidationScreen({
       // Clipboard blocked
     }
   };
+
+  const handleForgotPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotError(null);
+    setForgotSuccess(null);
+    const cleanEmail = forgotEmail.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setForgotError("Enter the email address associated with your account.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: cleanEmail,
+          redirectTo: window.location.origin,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as { status?: string; message?: string } | null;
+      if (!res.ok || data?.status !== "success") {
+        setForgotError(data?.message ?? "Could not send password reset link.");
+        return;
+      }
+      setForgotSuccess(
+        data.message ?? "If an account exists for that email, a password reset link has been sent.",
+      );
+    } catch {
+      setForgotError("Network error while requesting password reset.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (stage === "forgot") {
+    return (
+      <div className="min-h-screen w-full overflow-x-hidden bg-[#06030C] text-white flex flex-col items-center justify-center px-4 py-10">
+        <div className="w-full max-w-md space-y-6">
+          <div className="text-center space-y-1.5">
+            <h1 className="font-display font-bold tracking-tight text-xl sm:text-3xl text-white">
+              REZZEXLICENCEDASHBOARD
+            </h1>
+            <p className="text-xs text-slate-400">Account Recovery</p>
+          </div>
+          <form
+            onSubmit={handleForgotPassword}
+            className="bg-[#0E071B] border border-fuchsia-500/40 rounded-2xl p-6 sm:p-8 space-y-5"
+          >
+            <div className="space-y-1.5 text-center">
+              <div className="mx-auto w-11 h-11 rounded-2xl bg-fuchsia-500/15 border border-fuchsia-500/40 flex items-center justify-center mb-2">
+                <Mail className="w-5 h-5 text-fuchsia-300" />
+              </div>
+              <h2 className="font-display text-xl font-bold text-white">Reset Password</h2>
+              <p className="text-xs text-slate-400">
+                Enter your account email and we&apos;ll send a reset link. For username-only accounts,
+                contact the admin.
+              </p>
+            </div>
+            <div className="relative">
+              <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="email"
+                value={forgotEmail}
+                onChange={(e) => setForgotEmail(e.target.value)}
+                placeholder="Account email address"
+                className="w-full pl-10 pr-4 py-3 text-sm bg-[#170B2B] border border-fuchsia-500/35 rounded-xl text-white focus:outline-none focus:border-fuchsia-400"
+              />
+            </div>
+            {forgotError && (
+              <div className="bg-red-950/60 border border-red-500/40 rounded-xl p-3 text-xs text-red-200">
+                {forgotError}
+              </div>
+            )}
+            {forgotSuccess && (
+              <div className="bg-emerald-950/60 border border-emerald-500/40 rounded-xl p-3 text-xs text-emerald-200">
+                {forgotSuccess}
+              </div>
+            )}
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full py-3 text-sm font-semibold text-white bg-gradient-to-r from-fuchsia-600 to-pink-500 rounded-xl cursor-pointer disabled:opacity-50"
+            >
+              {submitting ? "Sending Link..." : "Send Reset Link"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setForgotError(null);
+                setForgotSuccess(null);
+                setStage("login");
+              }}
+              className="w-full text-xs text-slate-400 hover:text-white cursor-pointer"
+            >
+              Back to Sign In
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   if (stage === "otp") {
     return (
@@ -519,7 +624,7 @@ export function SecurityValidationScreen({
           <div className="space-y-1 text-center">
             <h2 className="font-display text-xl font-bold text-fuchsia-300">Sign In</h2>
             <p className="text-xs text-slate-400">
-              Sign in with your Supabase account email or assigned username.
+              Sign in with your name/username or email address.
             </p>
           </div>
           <div className="relative">
@@ -528,26 +633,43 @@ export function SecurityValidationScreen({
               type="text"
               value={identifier}
               onChange={(e) => setIdentifier(e.target.value)}
-              placeholder="Email or Username"
+              placeholder="Name / Username or Email"
               className="w-full pl-10 pr-4 py-3 text-sm bg-[#170B2B] border border-fuchsia-500/35 rounded-xl text-white"
             />
           </div>
-          <div className="relative">
-            <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type={showPassword ? "text" : "password"}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Password"
-              className="w-full pl-10 pr-10 py-3 text-sm bg-[#170B2B] border border-fuchsia-500/35 rounded-xl text-white"
-            />
-            <button
-              type="button"
-              onClick={() => setShowPassword((p) => !p)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-            >
-              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-            </button>
+          <div className="space-y-1.5">
+            <div className="relative">
+              <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type={showPassword ? "text" : "password"}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Password"
+                className="w-full pl-10 pr-10 py-3 text-sm bg-[#170B2B] border border-fuchsia-500/35 rounded-xl text-white"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((p) => !p)}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginError(null);
+                  setForgotError(null);
+                  setForgotSuccess(null);
+                  setForgotEmail(identifier.includes("@") ? identifier.trim() : "");
+                  setStage("forgot");
+                }}
+                className="text-[11px] text-fuchsia-300/90 hover:text-fuchsia-200 cursor-pointer"
+              >
+                Forgot Password?
+              </button>
+            </div>
           </div>
           {loginError && (
             <div className="bg-red-950/60 border border-red-500/40 rounded-xl p-3 text-xs text-red-200">
